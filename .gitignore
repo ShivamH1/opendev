@@ -13,3 +13,4 @@ config/personals.py
 apikeys.py
 
 .env
+notes.md
