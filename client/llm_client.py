@@ -1,14 +1,7 @@
-from openai import APIError
-from openai import APIConnectionError
 import asyncio
-from openai import RateLimitError
-from typing import AsyncGenerator
-from client.response import EventType
-from client.response import StreamEvent
-from client.response import TokenUsage
-from client.response import TextDelta
-from typing import Any
-from openai import AsyncOpenAI
+from openai import RateLimitError, APIError, APIConnectionError, AsyncOpenAI
+from typing import AsyncGenerator, Any
+from client.response import StreamEventType, StreamEvent, TextDelta, TokenUsage
 import os
 from dotenv import load_dotenv
 
@@ -57,7 +50,10 @@ class LLMClient:
                 try:
                     if stream:
                         async for event in self._stream_response(client, kwargs):
-                            if event.type == EventType.TEXT_DELTA and event.text_delta:
+                            if (
+                                event.type == StreamEventType.TEXT_DELTA
+                                and event.text_delta
+                            ):
                                 accumulated_text += event.text_delta.content
                             yield event
                             yielded_in_this_attempt = True
@@ -76,9 +72,7 @@ class LLMClient:
                         wait_time = 2**attempt
                         await asyncio.sleep(wait_time)
                     else:
-                        yield StreamEvent(
-                            type=EventType.ERROR, error=f"Rate Limit Exceeded: {e}"
-                        )
+                        yield StreamEvent.stream_error(f"Rate Limit Exceeded: {e}")
                         return
                 except APIConnectionError as e:
                     if attempt < self._max_retries:
@@ -90,12 +84,10 @@ class LLMClient:
                         wait_time = 2**attempt
                         await asyncio.sleep(wait_time)
                     else:
-                        yield StreamEvent(
-                            type=EventType.ERROR, error=f"Connection Error: {e}"
-                        )
+                        yield StreamEvent.stream_error(f"Connection Error: {e}")
                         return
                 except APIError as e:
-                    yield StreamEvent(type=EventType.ERROR, error=f"API Error: {e}")
+                    yield StreamEvent.stream_error(f"API Error: {e}")
                     return
         finally:
             current_messages.clear()
@@ -129,12 +121,14 @@ class LLMClient:
 
             if delta.content:
                 yield StreamEvent(
-                    type=EventType.TEXT_DELTA,
+                    type=StreamEventType.TEXT_DELTA,
                     text_delta=TextDelta(content=delta.content),
                 )
 
         yield StreamEvent(
-            type=EventType.MESSAGE_COMPLETE, finish_reason=finish_reason, usage=usage
+            type=StreamEventType.MESSAGE_COMPLETE,
+            finish_reason=finish_reason,
+            usage=usage,
         )
 
     async def _non_stream_response(
@@ -158,7 +152,7 @@ class LLMClient:
             )
 
         return StreamEvent(
-            type=EventType.MESSAGE_COMPLETE,
+            type=StreamEventType.MESSAGE_COMPLETE,
             text_delta=text_delta,
             finish_reason=choice.finish_reason,
             usage=usage,
