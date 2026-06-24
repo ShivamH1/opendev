@@ -1,3 +1,7 @@
+from openai import APIError
+from openai import APIConnectionError
+import asyncio
+from openai import RateLimitError
 from typing import AsyncGenerator
 from client.response import EventType
 from client.response import StreamEvent
@@ -17,6 +21,7 @@ OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL")
 class LLMClient:
     def __init__(self) -> None:
         self._client: AsyncOpenAI | None = None
+        self._max_retries: int = 3
 
     def get_client(self) -> AsyncOpenAI:
         if self._client is None:
@@ -42,14 +47,59 @@ class LLMClient:
             "stream": stream,
         }
 
-        if stream:
-            async for event in self._stream_response(client, kwargs):
-                yield event
-        else:
-            event = await self._non_stream_response(client, kwargs)
-            yield event
+        current_messages = list(messages)
+        accumulated_text = ""
 
-        return
+        try:
+            for attempt in range(self._max_retries + 1):
+                kwargs["messages"] = current_messages
+                yielded_in_this_attempt = False
+                try:
+                    if stream:
+                        async for event in self._stream_response(client, kwargs):
+                            if event.type == EventType.TEXT_DELTA and event.text_delta:
+                                accumulated_text += event.text_delta.content
+                            yield event
+                            yielded_in_this_attempt = True
+                    else:
+                        event = await self._non_stream_response(client, kwargs)
+                        yield event
+
+                    return
+                except RateLimitError as e:
+                    if attempt < self._max_retries:
+                        if yielded_in_this_attempt and accumulated_text:
+                            current_messages = list(messages) + [
+                                {"role": "assistant", "content": accumulated_text}
+                            ]
+                        # exponential backoff
+                        wait_time = 2**attempt
+                        await asyncio.sleep(wait_time)
+                    else:
+                        yield StreamEvent(
+                            type=EventType.ERROR, error=f"Rate Limit Exceeded: {e}"
+                        )
+                        return
+                except APIConnectionError as e:
+                    if attempt < self._max_retries:
+                        if yielded_in_this_attempt and accumulated_text:
+                            current_messages = list(messages) + [
+                                {"role": "assistant", "content": accumulated_text}
+                            ]
+                        # exponential backoff
+                        wait_time = 2**attempt
+                        await asyncio.sleep(wait_time)
+                    else:
+                        yield StreamEvent(
+                            type=EventType.ERROR, error=f"Connection Error: {e}"
+                        )
+                        return
+                except APIError as e:
+                    yield StreamEvent(type=EventType.ERROR, error=f"API Error: {e}")
+                    return
+        finally:
+            current_messages.clear()
+            accumulated_text = ""
 
     async def _stream_response(
         self, client: AsyncOpenAI, kwargs: dict[str, Any]
