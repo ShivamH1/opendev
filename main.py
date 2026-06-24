@@ -6,7 +6,7 @@ import asyncio
 async def main():
     client = LLMClient()
     messages = [{"role": "user", "content": "Hi what's up"}]
-    async for event in client.chat_completion(messages=messages, stream=False):
+    async for event in client.chat_completion(messages=messages, stream=True):
         print(event)
     print("Done")
 
