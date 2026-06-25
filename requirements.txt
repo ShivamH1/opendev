@@ -2,3 +2,4 @@ openai
 dotenv
 click
 rich
+tiktoken
