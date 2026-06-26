@@ -16,7 +16,7 @@ class CLI:
     async def run_single(self, message: str) -> str | None:
         async with Agent() as agent:
             self.agent = agent
-            await self._process_message(message)
+            return await self._process_message(message)
 
     async def _process_message(self, message: str) -> str | None:
         if not self.agent:
@@ -37,6 +37,35 @@ class CLI:
                 if assistant_stream:
                     self.tui.end_assistant()
                     assistant_stream = False
+            elif event.type == AgentEventType.TOOL_CALL_START:
+                if assistant_stream:
+                    self.tui.end_assistant()
+                    assistant_stream = False
+                name = event.data.get("name", "")
+                call_id = event.data.get("call_id", "")
+                console.print(f"\n[tool]Tool Call Start: {name} ({call_id})[/tool]")
+            elif event.type == AgentEventType.TOOL_CALL_DELTA:
+                # Delta arguments could be streamed, but printing on complete is cleaner
+                pass
+            elif event.type == AgentEventType.TOOL_CALL_COMPLETE:
+                tool_call = event.data.get("tool_call")
+                if tool_call:
+                    console.print(f"  [dim]Arguments: {tool_call.arguments}[/dim]")
+            elif event.type == AgentEventType.TOOL_RUN_START:
+                tool_call = event.data.get("tool_call")
+                if tool_call:
+                    console.print(f"[info]Executing tool: {tool_call.name}...[/info]")
+            elif event.type == AgentEventType.TOOL_RUN_COMPLETE:
+                tool_call = event.data.get("tool_call")
+                result = event.data.get("result")
+                if tool_call and result:
+                    if result.success:
+                        console.print(f"[success]Tool completed successfully.[/success]")
+                        console.print(f"[dim]Output preview:\n{result.output[:1000]}[/dim]")
+                        if len(result.output) > 1000:
+                            console.print(f"  [dim]... (truncated {len(result.output) - 1000} chars)[/dim]")
+                    else:
+                        console.print(f"[error]Tool execution failed: {result.error}[/error]")
             elif event.type == AgentEventType.AGENT_ERROR:
                 error = event.data.get("error", "Unknown Error")
                 details = event.data.get("details", {})

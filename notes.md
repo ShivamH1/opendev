@@ -1,126 +1,172 @@
-# Notes (Concise Version)
+# OpenDev Architecture & Design Notes
 
-## 1. Python `@dataclass` vs `Enum`
-
-- **The Problem:** Don't apply `@dataclass` to an `Enum` class.
-- **Why?**
-  - **`Enum`**: A fixed set of constants. Managed by `EnumMeta` which controls member instantiation and values.
-  - **`@dataclass`**: Generates boilerplate methods (`__init__`, `__repr__`) for data storage.
-  - **Conflict**: The enum metaclass conflicts with the dataclass generation process.
-- **Takeaway:** Use `Enum` for static categories (e.g., event types) and `@dataclass` for data transfer objects (e.g., payloads).
+This document provides a detailed breakdown of the OpenDev agent architecture, detailing the interactions between the LLM client, context manager, tool registry, and the iterative agent loop.
 
 ---
 
-## 2. Operator Overloading (`__add__`)
+## 1. High-Level Architecture Overview
 
-- **Concept:** Overloading Python's `+` operator via `__add__` on the `TokenUsage` class.
-- **Why?**
-  - **Readability**: Allows clean code like `total_usage = chunk1_usage + chunk2_usage`.
-  - **Encapsulation**: Keeps math logic inside the data model instead of scattering it in client loops.
+The system is decoupled into logical layers to isolate networking, state, execution, and UI rendering:
 
----
+```mermaid
+graph TD
+    CLI[main.py CLI / TUI] <--> |Yields AgentEvents| Agent[agent.py Agent]
+    Agent <--> |Messages & Tool Results| Context[manager.py ContextManager]
+    Agent <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
+    Agent --> |chat_completion| Client[llm_client.py LLMClient]
+    Client <--> |Unified StreamEvents| Agent
+    Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
+```
 
-## 3. Streaming vs. Non-Streaming Response Handling
-
-- **Streaming (`stream=True`)**:
-  - Emits multiple partial `StreamEvent`s of type `TEXT_DELTA` as tokens arrive from the provider.
-  - Emits a final `StreamEvent` of type `MESSAGE_COMPLETE` containing completion details (e.g., `finish_reason`, `usage`).
-- **Non-Streaming (`stream=False`)**:
-  - Performs a single API call, blocks until completion, and yields a single `StreamEvent` of type `MESSAGE_COMPLETE` containing the full message content and token usage.
-
----
-
-## 4. Why We Need `AsyncGenerator`, `StreamEvent`, and `TokenUsage`
-
-- **`AsyncGenerator[StreamEvent, None]`**:
-  - **Why**: Allows yielding events asynchronously. Callers consume both streaming and non-streaming APIs using one unified, non-blocking interface (`async for event in completion`).
-- **`StreamEvent`**:
-  - **Why**: A unified "envelope" type. Standardizes the output structure (containing `type`, `text_delta`, `error`, `usage`, `finish_reason`) regardless of whether the provider is streaming or not.
-- **`TokenUsage`**:
-  - **Why**: A structured object representing input, output, cached, and total tokens. Prevents dictionary lookup errors and allows easy aggregation (via `__add__`).
-- **`TextDelta`**:
-  - **Why**: Specifically represents chunked textual updates. Separating this makes it clear when the event contains raw text chunks vs. metadata.
+- **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
+- **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop, translates low-level network packets to high-level events, executes tool invocations, and updates the conversation history.
+- **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
+- **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
+- **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
 
 ---
 
-## 5. Separating Types into `response.py`
+## 2. The Unified LLM Client Streaming Contract
 
-- **Why separate schemas from client logic (`llm_client.py`)?**
-  - **Separation of Concerns**: Decouples network/vendor integration from the data structures. We can swap OpenAI for another provider without changing the event structures.
-  - **Strong Typing**: Enables IDE autocompletion and static verification.
-  - **Classmethods as Factory Constructors**: Creating dedicated constructor helpers (e.g., `StreamEvent.stream_error(error)`) encapsulates instantiation logic for specific states. This ensures DRY code and prevents bugs from manual initialization of common states (like error types) across different parts of the application.
+### The Challenge
+Usually, streaming (`stream=True`) and non-streaming (`stream=False`) API endpoints return completely different return types (an async iterator yielding delta frames vs. a single completed chat object). This forces the caller to write duplicate logic.
 
----
+### Our Solution: `AsyncGenerator[StreamEvent, None]`
+Both streaming and non-streaming calls are wrapped by `LLMClient.chat_completion(...)`. No matter the mode, it always returns an `AsyncGenerator` yielding `StreamEvent` envelopes:
 
-## 6. Python Advanced Typing & Lifecycle Details
-
-- **`from __future__ import annotations`**:
-  - **Why**: Postpones evaluation of type annotations. Enables class methods (like `__add__`) to reference their own class type (`TokenUsage`) before the class definition is complete (avoids name resolution errors).
-- **`__str__` in `TextDelta`**:
-  - **Why**: Overriding `__str__` allows casting the object to a string (`str(text_delta)`) or printing it directly, yielding only the actual content string.
-- **Connection Lifecycle Management (`close` method)**:
-  - **Why**: Under the hood, `AsyncOpenAI` maintains a connection pool (HTTP client). The `close()` method cleanly shuts down these active sockets, preventing connection leakage and warnings during application shutdown.
-- **Generator Cleanup & `GeneratorExit`**:
-  - **Why**: Wrapping generator logic in `try...finally` guarantees that memory cleanup (e.g., clearing accumulated strings/lists) runs even if the caller breaks out of the loop early. When a loop is broken early, Python raises `GeneratorExit` inside the generator frame, which triggers the `finally` block.
-- **Asynchronous Context Managers (`__aenter__` and `__aexit__`)**:
-  - **Why**: Used to manage async setup/teardown (like closing client connections automatically).
-  - **Protocol**: `__aexit__` **must** accept 4 arguments: `self`, `exc_type`, `exc_val`, and `exc_tb` to handle exceptions occurring inside the `async with` block. Omitting them causes a `TypeError` on exit.
+- **Streaming Mode (`stream=True`)**:
+  - Yields multiple `StreamEvent`s of type `TEXT_DELTA` (for text answers) or `TOOL_CALL_START` / `TOOL_CALL_DELTA` (for tool call parameters) as they arrive.
+  - Yields a final `StreamEvent` of type `MESSAGE_COMPLETE` containing token usage, finish reasons, etc.
+- **Non-Streaming Mode (`stream=False`)**:
+  - Performs a single API call, blocks until done, and yields a single `MESSAGE_COMPLETE` event containing the pre-assembled text or tool calls.
 
 ---
 
-## 7. Intelligent Retry & Continuation in Asynchronous Streams
+## 3. The Anatomy of a Streaming Tool Call
 
-- **The Problem:**
-  - Retrying a stream from scratch mid-way duplicates previously yielded text.
-  - Simply failing/aborting mid-way leaves the user with an incomplete response.
-- **Our Hybrid Continuation Solution:**
-  - **No prior yield:** If the initial request fails, safe to retry using the original messages.
-  - **Mid-stream failure:** Accumulate yielded text (`accumulated_text`). Upon a retryable error, construct the retry request by appending the partial text as an `assistant` message to the request history:
-    ```python
-    current_messages = list(messages) + [{"role": "assistant", "content": accumulated_text}]
-    ```
-- **Takeaway:** By combining pre-fill injection with stateful tracking of yields, we achieve the best of both worlds: complete responses without duplicate output or broken rendering.
+### How LLMs Stream Tool Calls
+When an LLM decides to call a tool, it streams the arguments token-by-token. The structure returned by the provider looks like this in successive packets:
 
----
+1. **First Chunk**:
+   ```json
+   { "index": 0, "id": "call_abc123", "function": { "name": "read_file", "arguments": "" } }
+   ```
+2. **Subsequent Chunks**:
+   ```json
+   { "index": 0, "function": { "arguments": "{\"pa" } }
+   ```
+   ```json
+   { "index": 0, "function": { "arguments": "th\":\"req\"}" } }
+   ```
 
-## 8. Agent Event System & Layered Architecture
+Note that the `name` and `id` are only sent in the first chunk. Subsequent chunks only send the `index` and delta `arguments`.
 
-- **Concept:** Decoupling raw LLM streaming events (`StreamEvent`) from agent-level events (`AgentEvent`).
-- **Why?**
-  - **Abstraction**: The agent loop yields high-level states (e.g., `AGENT_START`, `AGENT_END`, `AGENT_ERROR`, `TEXT_COMPLETE`) instead of exposing raw provider-specific completion chunks.
-  - **Flexibility**: Allows adding future agent phases (e.g., tool execution, subagent delegation) without modifying the terminal rendering code.
-- **`AgentEvent` Design Pattern**:
-  - **Generic Schema**: Uses a single `@dataclass` with a `type` and a generic `data: dict` payload, rather than creating separate subclass objects. This simplifies serialization and client parsing.
-  - **Factory Classmethods**: Implements clean constructors (`agent_start`, `agent_end`, `agent_error`, `text_delta`) to guarantee structured and validated dictionaries in the `data` payload.
-- **TUI & CLI Separation**:
-  - **TUI (Terminal User Interface)**: Encapsulates all console aesthetics (drawing rule lines, headers, colored labels, and raw token print flows).
-  - **Rich Theme Customization**: Custom color palettes and formatting rules (e.g., `[error]`, `[warning]`, `[assistant]`, `[border]`) are centralized in a single `AGENT_THEME` object. This makes UI customization and dark/light mode switches trivial without touching operational logic.
+### Stateful Reconstruction
+Because the arguments stream chunk-by-chunk, the `LLMClient` must statefully reconstruct them. We maintain a local dictionary mapping the tool index to the collected content:
 
----
+```python
+tool_calls: dict[int, dict[str, Any]] = {}
+```
 
-## 9. Conversation History & Context Management (`ContextManager`)
-
-- **Concept:** Encapsulating stateful chat history in a dedicated `ContextManager`.
-- **Why?**
-  - **Decoupling**: Separates raw history tracking from the `Agent`'s business/decision-making logic.
-  - **Payload Formatting**: Formats a clean list of message dicts (injecting system prompt at the beginning) for model input.
-  - **Token Tracking**: Pairs each message with its token count upon insertion for precise tracking.
+As the chunks arrive, the client executes the following logic:
+1. If the index is new, initialize a dictionary tracking the tool's `id`, `name`, and accumulated `arguments` buffer, and yield a `TOOL_CALL_START` event.
+2. For every chunk (including the first), if `function.arguments` is present, append it to the accumulated string buffer and yield a `TOOL_CALL_DELTA` carrying the delta chunk.
+3. Once the stream ends, iterate over all reconstructed tool definitions, parse the arguments buffer from a JSON string to a Python dictionary, and yield a `TOOL_CALL_COMPLETE` carrying the fully assembled `ToolCall` object.
 
 ---
 
-## 10. Local Token Counting (`tiktoken`)
+## 4. The Agentic Loop & Multi-Turn Tool Execution
 
-- **Concept:** Measuring prompt/completion length locally using `tiktoken`.
-- **Why?**
-  - **Context-Window Guarding**: Essential for truncating or summarizing history when approaching context limits.
-  - **Robust Fallbacks**: Resolves model encoding dynamically (e.g. falling back to `cl100k_base` or character-based heuristics if the network/model resolution fails).
-- **Takeaway:** Avoids redundant API calls and preserves context limits client-side.
+The agent operates in a recursive loop until the model is finished calling tools:
+
+```
+  ┌──────────────────────────────────────────────────────────┐
+  │                                                          │
+  ▼                                                          │
+Query LLM Client ──► Are Tool Calls Requested? ──► [No] ──► End Turn
+                         │
+                       [Yes]
+                         │
+                         ▼
+                 Execute Tool(s)
+                         │
+                         ▼
+            Append Results as Tool Messages ─────────┘
+```
+
+### The Code Loop (`agent.py`)
+To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` structure:
+
+1. **Query LLM**: Call `chat_completion` using the current conversation history.
+2. **Accumulate Events**:
+   - Stream `TEXT_DELTA` (answering text) or `TOOL_CALL_START` / `TOOL_CALL_DELTA` (arguments) to the UI.
+   - Accumulate any completed `ToolCall`s in a local list.
+3. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `ContextManager`.
+4. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
+5. **Tool Execution**:
+   - For each requested tool call, run `tool_registry.invoke(name, arguments, cwd)`.
+   - Record the outcome in `ContextManager` as a `"role": "tool"` message containing the matching `tool_call_id`.
+6. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
 
 ---
 
-## 11. Dynamic System Prompt Generation
+## 5. Context Manager & Message Formats
 
-- **Concept:** Dynamically building the system prompt from modular components (identity, operational rules, security instructions).
-- **Why?**
-  - **Maintainability**: Breaking down massive system prompts into clean helper functions prevents monolithic configuration files.
-  - **Context Injection**: Allows dynamic runtime variables (like OS, directory, time) to be easily injected into specific system instructions.
+The context manager translates python-level objects to standard OpenAI API schemas:
+
+### Assistant Message with Tool Calls
+When the assistant requests tool calls, we store them as part of the assistant message:
+```json
+{
+  "role": "assistant",
+  "content": null,
+  "tool_calls": [
+    {
+      "id": "call_abc123",
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"requirements.txt\"}"
+      }
+    }
+  ]
+}
+```
+
+### Tool Response Message
+The result of each tool invocation is appended to the message history:
+```json
+{
+  "role": "tool",
+  "tool_call_id": "call_abc123",
+  "name": "read_file",
+  "content": "openai\ndotenv\nclick"
+}
+```
+
+---
+
+## 6. Python Gotchas & Advanced Concepts
+
+### 1. `@dataclass` vs `Enum`
+Do not decorate an `Enum` with `@dataclass`. Enums are constant lookups governed by the metaclass `EnumMeta`, whereas `@dataclass` generates class lifecycle code (`__init__`, etc.) which conflicts with how Enum members are instantiated.
+- **Rule**: Use `Enum` for categories (like `StreamEventType`) and `@dataclass` for payloads (like `ToolCall`).
+
+### 2. Operator Overloading (`__add__`)
+We overload the `+` operator on `TokenUsage` to aggregate usage statistics across multiple completion steps easily:
+```python
+def __add__(self, other: TokenUsage) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+        completion_tokens=self.completion_tokens + other.completion_tokens,
+        ...
+    )
+```
+
+### 3. Stream Continuation on Retry
+If a streaming request fails halfway, retrying the whole prompt from scratch duplicates the output. 
+- **Continuation Pattern**: We catch retryable errors, save whatever assistant text was yielded so far, append it as a temporary `assistant` response to the message history, and request a retry starting from that midpoint.
+
+### 4. `from __future__ import annotations`
+Postpones evaluation of type annotations, enabling methods inside a class to reference their own class type (e.g. `def check(self) -> MyClass`) before the class definition is completed. 
+- **Rule**: This must be the very first line of any python file. If placed after regular imports, it raises a `SyntaxError`.

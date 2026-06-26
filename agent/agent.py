@@ -1,4 +1,6 @@
 from __future__ import annotations
+from client.response import ToolCall
+from tools.registry import create_default_registry
 from context.manager import ContextManager
 from agent.events import AgentEvent, AgentEventType
 from client.response import StreamEventType
@@ -10,6 +12,7 @@ class Agent:
     def __init__(self):
         self.client = LLMClient()
         self.context_manager = ContextManager()
+        self.tool_registry = create_default_registry()
 
     async def run(self, message: str):
         yield AgentEvent.agent_start(message)
@@ -25,23 +28,83 @@ class Agent:
         yield AgentEvent.agent_end(final_response)
 
     async def _agentic_loop(self) -> AsyncGenerator[AgentEvent, None]:
-        response_text = ""
+        import os
+        from pathlib import Path
 
-        async for event in self.client.chat_completion(
-            messages=self.context_manager.get_messages(), stream=True
-        ):
-            if event.type == StreamEventType.TEXT_DELTA:
-                if event.text_delta:
-                    content = event.text_delta.content
-                    response_text += content
-                    yield AgentEvent.text_delta(content or "")
-            elif event.type == StreamEventType.ERROR:
-                yield AgentEvent.agent_error(event.error or "Unknown error occured")
+        cwd = Path(os.getcwd())
 
-        self.context_manager.add_assistant_message(response_text or None)
+        while True:
+            response_text = ""
+            tools_schemas = self.tool_registry.get_schemas()
+            tool_calls: list[ToolCall] = []
 
-        if response_text:
-            yield AgentEvent.text_complete(response_text)
+            async for event in self.client.chat_completion(
+                messages=self.context_manager.get_messages(),
+                tools=tools_schemas if tools_schemas else None,
+                stream=True,
+            ):
+                if event.type == StreamEventType.TEXT_DELTA:
+                    if event.text_delta:
+                        content = event.text_delta.content
+                        response_text += content
+                        yield AgentEvent.text_delta(content or "")
+                elif event.type == StreamEventType.TOOL_CALL_START:
+                    if event.tool_call_delta:
+                        yield AgentEvent.tool_call_start(
+                            call_id=event.tool_call_delta.call_id,
+                            name=event.tool_call_delta.name or "",
+                        )
+                elif event.type == StreamEventType.TOOL_CALL_DELTA:
+                    if event.tool_call_delta:
+                        yield AgentEvent.tool_call_delta(
+                            call_id=event.tool_call_delta.call_id,
+                            arguments_delta=event.tool_call_delta.arguments_delta or "",
+                        )
+                elif event.type == StreamEventType.TOOL_CALL_COMPLETE:
+                    if event.tool_call:
+                        tool_calls.append(event.tool_call)
+                        yield AgentEvent.tool_call_complete(event.tool_call)
+                elif event.type == StreamEventType.ERROR:
+                    yield AgentEvent.agent_error(event.error or "Unknown error occured")
+
+            self.context_manager.add_assistant_message(
+                content=response_text or None,
+                tool_calls=tool_calls or None,
+            )
+
+            if response_text:
+                yield AgentEvent.text_complete(response_text)
+
+            if not tool_calls:
+                break
+
+            for tc in tool_calls:
+                yield AgentEvent.tool_run_start(tc)
+                try:
+                    result = await self.tool_registry.invoke(
+                        tc.name, tc.arguments or {}, cwd=cwd
+                    )
+                    self.context_manager.add_tool_message(
+                        tool_call_id=tc.call_id,
+                        name=tc.name,
+                        content=(
+                            result.output
+                            if result.success
+                            else (result.error or "Unknown tool error")
+                        ),
+                    )
+                    yield AgentEvent.tool_run_complete(tc, result)
+                except Exception as e:
+                    error_msg = f"Tool execution failed: {str(e)}"
+                    from tools.base import ToolResult
+
+                    result = ToolResult.error_result(error=error_msg, output=error_msg)
+                    self.context_manager.add_tool_message(
+                        tool_call_id=tc.call_id,
+                        name=tc.name,
+                        content=error_msg,
+                    )
+                    yield AgentEvent.tool_run_complete(tc, result)
 
     async def __aenter__(self) -> Agent:
         return self

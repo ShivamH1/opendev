@@ -1,20 +1,35 @@
 from typing import Any
 from prompts.system import get_system_prompt
 from dataclasses import dataclass
-from utils.text import count_token
+from utils.text import count_tokens
+from client.response import ToolCall
 
 
 @dataclass
 class MessageItem:
     role: str
-    content: str
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
     token_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"role": self.role}
 
-        if self.content:
+        if self.content is not None:
             result["content"] = self.content
+        elif self.role == "assistant" and self.tool_calls is not None:
+            result["content"] = None
+
+        if self.tool_calls is not None:
+            result["tool_calls"] = self.tool_calls
+
+        if self.tool_call_id is not None:
+            result["tool_call_id"] = self.tool_call_id
+
+        if self.name is not None:
+            result["name"] = self.name
 
         return result
 
@@ -27,15 +42,46 @@ class ContextManager:
 
     def add_user_message(self, content: str) -> None:
         item = MessageItem(
-            role="user", content=content, token_count=count_token(content, self._model)
+            role="user", content=content, token_count=count_tokens(content, self._model)
         )
         self._messages.append(item)
 
-    def add_assistant_message(self, content: str) -> None:
+    def add_assistant_message(self, content: str | None, tool_calls: list[ToolCall] | None = None) -> None:
+        formatted_tool_calls = None
+        if tool_calls:
+            import json
+            formatted_tool_calls = [
+                {
+                    "id": tc.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments) if isinstance(tc.arguments, dict) else (tc.arguments or "{}"),
+                    }
+                }
+                for tc in tool_calls
+            ]
+
+        count_text = content or ""
+        if formatted_tool_calls:
+            import json
+            count_text += json.dumps(formatted_tool_calls)
+
         item = MessageItem(
             role="assistant",
-            content=content or "",
-            token_count=count_token(content, self._model),
+            content=content,
+            tool_calls=formatted_tool_calls,
+            token_count=count_tokens(count_text, self._model),
+        )
+        self._messages.append(item)
+
+    def add_tool_message(self, tool_call_id: str, name: str, content: str) -> None:
+        item = MessageItem(
+            role="tool",
+            tool_call_id=tool_call_id,
+            name=name,
+            content=content,
+            token_count=count_tokens(content, self._model),
         )
         self._messages.append(item)
 
