@@ -59,7 +59,7 @@ class Tool(abc.ABC):
 
     @property
     def schema(self) -> dict[str, Any] | type["BaseModel"]:
-        raise NotImplemented("Tool must defined schema property")
+        raise NotImplementedError("Tool must define a schema property")
 
     @abc.abstractmethod
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
@@ -93,7 +93,7 @@ class Tool(abc.ABC):
 
     async def get_confirmation(
         self, invocation: ToolInvocation
-    ) -> ToolInvocation | None:
+    ) -> ToolConfirmation | None:
         if not self.is_mutating(invocation.params):
             return None
 

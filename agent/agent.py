@@ -1,22 +1,28 @@
 from __future__ import annotations
-from client.response import ToolCall
+import os
+from pathlib import Path
+from client.response import ToolCall, StreamEventType, TokenUsage
 from tools.registry import create_default_registry
+from tools.base import ToolResult
 from context.manager import ContextManager
 from agent.events import AgentEvent, AgentEventType
-from client.response import StreamEventType
 from client.llm_client import LLMClient
 from typing import AsyncGenerator, Any
 
 
 class Agent:
+    MAX_ITERATIONS = 25
+
     def __init__(self):
         self.client = LLMClient()
         self.context_manager = ContextManager()
         self.tool_registry = create_default_registry()
+        self._total_usage: TokenUsage | None = None
 
     async def run(self, message: str):
         yield AgentEvent.agent_start(message)
         self.context_manager.add_user_message(message)
+        self._total_usage = None
 
         final_response: str | None = None
         async for event in self._agentic_loop():
@@ -25,15 +31,21 @@ class Agent:
             if event.type == AgentEventType.TEXT_COMPLETE:
                 final_response = event.data.get("text_complete")
 
-        yield AgentEvent.agent_end(final_response)
+        yield AgentEvent.agent_end(final_response, usage=self._total_usage)
 
     async def _agentic_loop(self) -> AsyncGenerator[AgentEvent, None]:
-        import os
-        from pathlib import Path
-
         cwd = Path(os.getcwd())
+        iterations = 0
 
         while True:
+            iterations += 1
+            if iterations > self.MAX_ITERATIONS:
+                yield AgentEvent.agent_error(
+                    f"Maximum iterations ({self.MAX_ITERATIONS}) reached "
+                    "without completing the request."
+                )
+                break
+
             response_text = ""
             tools_schemas = self.tool_registry.get_schemas()
             tool_calls: list[ToolCall] = []
@@ -64,6 +76,13 @@ class Agent:
                     if event.tool_call:
                         tool_calls.append(event.tool_call)
                         yield AgentEvent.tool_call_complete(event.tool_call)
+                elif event.type == StreamEventType.MESSAGE_COMPLETE:
+                    if event.usage:
+                        self._total_usage = (
+                            event.usage
+                            if self._total_usage is None
+                            else self._total_usage + event.usage
+                        )
                 elif event.type == StreamEventType.ERROR:
                     yield AgentEvent.agent_error(event.error or "Unknown error occured")
 
@@ -96,8 +115,6 @@ class Agent:
                     yield AgentEvent.tool_run_complete(tc, result)
                 except Exception as e:
                     error_msg = f"Tool execution failed: {str(e)}"
-                    from tools.base import ToolResult
-
                     result = ToolResult.error_result(error=error_msg, output=error_msg)
                     self.context_manager.add_tool_message(
                         tool_call_id=tc.call_id,

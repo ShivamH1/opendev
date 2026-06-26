@@ -25,9 +25,9 @@ def estimate_tokens(text: str) -> int:
 
 def truncate_text(
     text: str,
-    model: str,
     max_tokens: int,
     suffix: str = "\n... [truncated]",
+    model: str = "gpt-4",
     preserve_lines: bool = True,
 ):
     current_tokens = count_tokens(text, model)

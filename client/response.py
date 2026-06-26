@@ -60,6 +60,7 @@ class StreamEvent:
     finish_reason: str | None = None
     tool_call_delta: ToolCallDelta | None = None
     tool_call: ToolCall | None = None
+    tool_calls: list[ToolCall] | None = None
     usage: TokenUsage | None = None
 
     @classmethod

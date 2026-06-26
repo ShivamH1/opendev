@@ -1,3 +1,4 @@
+import json
 from typing import Any
 from prompts.system import get_system_prompt
 from dataclasses import dataclass
@@ -49,7 +50,6 @@ class ContextManager:
     def add_assistant_message(self, content: str | None, tool_calls: list[ToolCall] | None = None) -> None:
         formatted_tool_calls = None
         if tool_calls:
-            import json
             formatted_tool_calls = [
                 {
                     "id": tc.call_id,
@@ -64,7 +64,6 @@ class ContextManager:
 
         count_text = content or ""
         if formatted_tool_calls:
-            import json
             count_text += json.dumps(formatted_tool_calls)
 
         item = MessageItem(

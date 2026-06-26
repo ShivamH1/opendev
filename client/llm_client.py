@@ -32,7 +32,20 @@ class LLMClient:
             await self._client.close()
             self._client = None
 
-    def _build_tools(self, tools: list[dict[str, Any]] | None = None):
+    @staticmethod
+    def _build_usage(usage: Any) -> TokenUsage:
+        # `prompt_tokens_details` is absent on some providers (e.g. openrouter
+        # free models), so guard the cached-token access.
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", 0) or 0
+        return TokenUsage(
+            prompt_tokens=usage.prompt_tokens or 0,
+            completion_tokens=usage.completion_tokens or 0,
+            total_tokens=usage.total_tokens or 0,
+            cached_tokens=cached,
+        )
+
+    def _build_tools(self, tools: list[dict[str, Any]]):
         return [
             {
                 "type": "function",
@@ -128,13 +141,8 @@ class LLMClient:
         tool_calls: dict[int, dict[str, Any]] = {}
 
         async for chunk in response:
-            if hasattr(chunk, "usage") and chunk.usage:
-                usage = TokenUsage(
-                    prompt_tokens=chunk.usage.prompt_tokens,
-                    completion_tokens=chunk.usage.completion_tokens,
-                    total_tokens=chunk.usage.total_tokens,
-                    cached_tokens=chunk.usage.prompt_tokens_details.cached_tokens,
-                )
+            if getattr(chunk, "usage", None):
+                usage = self._build_usage(chunk.usage)
 
             if not chunk.choices:
                 continue
@@ -231,16 +239,12 @@ class LLMClient:
 
         usage = None
         if response.usage:
-            usage = TokenUsage(
-                prompt_tokens=response.usage.prompt_tokens,
-                completion_tokens=response.usage.completion_tokens,
-                total_tokens=response.usage.total_tokens,
-                cached_tokens=response.usage.prompt_tokens_details.cached_tokens,
-            )
+            usage = self._build_usage(response.usage)
 
         return StreamEvent(
             type=StreamEventType.MESSAGE_COMPLETE,
             text_delta=text_delta,
             finish_reason=choice.finish_reason,
+            tool_calls=tool_calls or None,
             usage=usage,
         )

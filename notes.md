@@ -170,3 +170,27 @@ If a streaming request fails halfway, retrying the whole prompt from scratch dup
 ### 4. `from __future__ import annotations`
 Postpones evaluation of type annotations, enabling methods inside a class to reference their own class type (e.g. `def check(self) -> MyClass`) before the class definition is completed. 
 - **Rule**: This must be the very first line of any python file. If placed after regular imports, it raises a `SyntaxError`.
+
+### 5. `raise NotImplemented` vs `raise NotImplementedError`
+`NotImplemented` is a special constant value returned by binary operators to signal that they do not support a given type. It is **not** an exception class. Raising it raises a `TypeError` at runtime.
+- **Rule**: Always raise `NotImplementedError` to denote abstract or incomplete methods.
+
+### 6. Signature Argument Ordering & Optional Defaults
+When defining function signatures in utilities that might be called with positional arguments (like `truncate_text`), placing optional arguments with default values *before* non-default arguments raises a `SyntaxError`.
+- **Takeaway**: Always place positional/non-default arguments first, followed by optional parameters with defaults. If a parameter becomes optional later (e.g. `model`), reorder the signature or supply defaults appropriately to avoid breaking existing positional invocations.
+
+---
+
+## 7. Multi-Turn Run Safeguards, Usage Aggregation, and Provider-Agnostic Parsing
+
+### 1. Agentic Iteration Limits (Loop Guardrails)
+Since agents run in a `while True:` loop executing tools and feeding responses back to the LLM, they are susceptible to "infinite loop traps" if the model hallucinates arguments, attempts recursive self-correction, or falls into a validation cycle.
+- **Solution**: Define a static `MAX_ITERATIONS = 25` limit inside `Agent`. Track the iteration count and yield an `agent_error` if it is exceeded, preventing runaway execution cost and API rate limit exhaustion.
+
+### 2. Usage Aggregation across Multiple Completion Turns
+Each agent cycle query to the LLM (e.g., tool requests, followed by the final text summary) counts as a distinct completion query with its own token usage payload. To calculate the *actual* total cost of the agent request, usage must be aggregated over all loops.
+- **Solution**: We listen for the client's `StreamEventType.MESSAGE_COMPLETE` events, extract the usage from each completion turn, and accumulate it to `self._total_usage` using our overloaded `+` operator. The aggregated usage is finally yielded to the user in `AgentEvent.agent_end`.
+
+### 3. Provider-Agnostic Usage Parsing (Safe Attribute Extraction)
+Different LLM providers (and different models behind OpenRouter) return varying JSON structures for token statistics. For example, some models return `prompt_tokens_details` as `null` or omit it entirely, which raises an `AttributeError` when trying to read `.cached_tokens`.
+- **Solution**: We isolate the usage construction in a static helper `_build_usage(usage: Any) -> TokenUsage`, using `getattr(details, "cached_tokens", 0) or 0` to safely access nested parameters with default fallbacks. This guarantees that model/provider changes do not crash the agent stream parser.
