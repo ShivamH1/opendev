@@ -3,3 +3,4 @@ dotenv
 click
 rich
 tiktoken
+pydantic
