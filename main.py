@@ -1,3 +1,6 @@
+from pathlib import Path
+from config.loader import load_config
+from config.config import Config
 from ui.tui import TUI, get_console
 from agent.agent import Agent
 from agent.events import AgentEventType
@@ -9,17 +12,18 @@ console = get_console()
 
 
 class CLI:
-    def __init__(self):
+    def __init__(self, config: Config):
+        self.config = config
         self.agent: Agent | None = None
         self.tui = TUI(console=console)
 
     async def run_single(self, message: str) -> str | None:
-        async with Agent() as agent:
+        async with Agent(self.config) as agent:
             self.agent = agent
             return await self._process_message(message)
 
-    async def run_interactive(self) -> str | None:
-        async with Agent() as agent:
+    async def run_interactive(self) -> None:
+        async with Agent(self.config) as agent:
             self.agent = agent
 
             while True:
@@ -64,7 +68,6 @@ class CLI:
                 call_id = event.data.get("call_id", "")
                 console.print(f"\n[tool]Tool Call Start: {name} ({call_id})[/tool]")
             elif event.type == AgentEventType.TOOL_CALL_DELTA:
-                # Delta arguments could be streamed, but printing on complete is cleaner
                 pass
             elif event.type == AgentEventType.TOOL_CALL_COMPLETE:
                 tool_call = event.data.get("tool_call")
@@ -105,8 +108,29 @@ class CLI:
 
 @click.command()
 @click.argument("prompt", required=False)
-def main(prompt: str | None):
-    cli = CLI()
+@click.option(
+    "--cwd",
+    "-c",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Current working directory",
+)
+def main(prompt: str | None, cwd: str | None):
+    try:
+        config = load_config(cwd)
+    except Exception as e:
+        console.print(f"[error]Configuration Error: {e}[/error]")
+        sys.exit(1)
+
+    errors = config.validate()
+
+    if errors:
+        for error in errors:
+            console.print(f"[error]{error}[/error]")
+
+        sys.exit(1)
+
+    cli = CLI(config)
+
     if prompt:
         result = asyncio.run(cli.run_single(prompt))
         if result is None:

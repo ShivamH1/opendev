@@ -1,21 +1,19 @@
 from __future__ import annotations
-import os
-from pathlib import Path
 from client.response import ToolCall, StreamEventType, TokenUsage
 from tools.registry import create_default_registry
 from tools.base import ToolResult
 from context.manager import ContextManager
 from agent.events import AgentEvent, AgentEventType
 from client.llm_client import LLMClient
+from config.config import Config
 from typing import AsyncGenerator, Any
 
 
 class Agent:
-    MAX_ITERATIONS = 25
-
-    def __init__(self):
-        self.client = LLMClient()
-        self.context_manager = ContextManager()
+    def __init__(self, config: Config):
+        self.config = config
+        self.client = LLMClient(config)
+        self.context_manager = ContextManager(config)
         self.tool_registry = create_default_registry()
         self._total_usage: TokenUsage | None = None
 
@@ -34,14 +32,14 @@ class Agent:
         yield AgentEvent.agent_end(final_response, usage=self._total_usage)
 
     async def _agentic_loop(self) -> AsyncGenerator[AgentEvent, None]:
-        cwd = Path(os.getcwd())
+        cwd = self.config.cwd
         iterations = 0
 
         while True:
             iterations += 1
-            if iterations > self.MAX_ITERATIONS:
+            if iterations > self.config.max_turns:
                 yield AgentEvent.agent_error(
-                    f"Maximum iterations ({self.MAX_ITERATIONS}) reached "
+                    f"Maximum turns ({self.config.max_turns}) reached "
                     "without completing the request."
                 )
                 break

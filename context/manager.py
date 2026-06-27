@@ -4,6 +4,7 @@ from prompts.system import get_system_prompt
 from dataclasses import dataclass
 from utils.text import count_tokens
 from client.response import ToolCall
+from config.config import Config
 
 
 @dataclass
@@ -36,9 +37,10 @@ class MessageItem:
 
 
 class ContextManager:
-    def __init__(self) -> None:
-        self._system_prompt = get_system_prompt()
-        self._model = "openrouter/free"
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._system_prompt = get_system_prompt(config)
+        self._model = config.model_name
         self._messages: list[MessageItem] = []
 
     def add_user_message(self, content: str) -> None:
