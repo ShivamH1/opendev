@@ -29,7 +29,7 @@ class MessageItem:
         if self.tool_call_id is not None:
             result["tool_call_id"] = self.tool_call_id
 
-        if self.name is not None:
+        if self.name is not None and self.role != "tool":
             result["name"] = self.name
 
         return result
@@ -47,7 +47,9 @@ class ContextManager:
         )
         self._messages.append(item)
 
-    def add_assistant_message(self, content: str | None, tool_calls: list[ToolCall] | None = None) -> None:
+    def add_assistant_message(
+        self, content: str | None, tool_calls: list[ToolCall] | None = None
+    ) -> None:
         formatted_tool_calls = None
         if tool_calls:
             formatted_tool_calls = [
@@ -56,8 +58,12 @@ class ContextManager:
                     "type": "function",
                     "function": {
                         "name": tc.name,
-                        "arguments": json.dumps(tc.arguments) if isinstance(tc.arguments, dict) else (tc.arguments or "{}"),
-                    }
+                        "arguments": (
+                            json.dumps(tc.arguments)
+                            if isinstance(tc.arguments, dict)
+                            else (tc.arguments or "{}")
+                        ),
+                    },
                 }
                 for tc in tool_calls
             ]
