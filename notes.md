@@ -10,7 +10,8 @@ The system is decoupled into logical layers to isolate networking, state, execut
 
 ```mermaid
 graph TD
-    CLI[main.py CLI / TUI] <--> |Yields AgentEvents| Agent[agent.py Agent]
+    Loader[loader.py ConfigLoader] --> |Config| CLI[main.py CLI / TUI]
+    CLI <--> |Yields AgentEvents| Agent[agent.py Agent]
     Agent <--> |Messages & Tool Results| Context[manager.py ContextManager]
     Agent <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
     Agent --> |chat_completion| Client[llm_client.py LLMClient]
@@ -19,6 +20,7 @@ graph TD
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
+- **Configuration Layer (`config/config.py`, `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
 - **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop, translates low-level network packets to high-level events, executes tool invocations, and updates the conversation history.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
@@ -108,6 +110,12 @@ To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` str
    - Record the outcome in `ContextManager` as a `"role": "tool"` message containing the matching `tool_call_id`.
 6. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
 
+### Interactive CLI Loop (`main.py`)
+To allow users to carry out multi-turn conversations with the agent interactively in the terminal, we introduced `run_interactive()`. It:
+- Prompts the user with a dynamic shell line (`>`).
+- Processes user messages sequentially, sending them through the main `Agent` pipeline.
+- Gracefully handles exit requests via `/exit` or terminal EOF (`Ctrl+D`), and formats keyboard interrupts (`Ctrl+C`) cleanly.
+
 ---
 
 ## 5. Context Manager & Message Formats
@@ -194,3 +202,25 @@ Each agent cycle query to the LLM (e.g., tool requests, followed by the final te
 ### 3. Provider-Agnostic Usage Parsing (Safe Attribute Extraction)
 Different LLM providers (and different models behind OpenRouter) return varying JSON structures for token statistics. For example, some models return `prompt_tokens_details` as `null` or omit it entirely, which raises an `AttributeError` when trying to read `.cached_tokens`.
 - **Solution**: We isolate the usage construction in a static helper `_build_usage(usage: Any) -> TokenUsage`, using `getattr(details, "cached_tokens", 0) or 0` to safely access nested parameters with default fallbacks. This guarantees that model/provider changes do not crash the agent stream parser.
+
+---
+
+## 8. Configuration Management & Workspace Customization
+
+OpenDev supports a flexible, multi-tiered configuration system leveraging Pydantic schemas, TOML files, and automatic rules discovery.
+
+### Hierarchical Settings Merging
+Settings are loaded and resolved in order of precedence:
+1. **User Global Config**: Loaded from the standard OS configuration directory (e.g. `%APPDATA%\OpenDev\config.toml` on Windows) via `platformdirs`.
+2. **Project Local Config**: Loaded from `.OpenDev/config.toml` within the current workspace. This overrides global configuration values.
+3. **Environment Variables**: Managed using `dotenv`. Credentials like `API_KEY` and `BASE_URL` are kept in `.env` and read dynamically.
+4. **Command Line Options**: Flags like `--cwd` or `-c` override the target directory.
+
+### Automatic Rules Discovery (`AGENTS.md`)
+If no developer instructions are explicitly defined in the TOML configuration files, OpenDev automatically looks for a project-scoped `AGENTS.md` file in the current working directory. The file contents are loaded and appended to the LLM system prompt.
+
+### Pydantic Validation & Custom Error Handling
+- **`Config` Schema**: Built using Pydantic `BaseModel`. Ensures type safety, provides default values (e.g., maximum turns limit, context windows, default model name, and temperature range limits `0.0 <= temp <= 2.0`), and resolves fields at construction.
+- **Custom Exceptions (`utils/errors.py`)**:
+  - `AgentError`: Custom base exception that prints key-value diagnostic metadata and traces the root cause.
+  - `ConfigError`: Specialised exception for tracking broken TOML syntax, unreadable config paths, or validation failures, ensuring clean diagnostic output to the terminal without raw tracebacks.
