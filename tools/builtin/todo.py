@@ -34,8 +34,9 @@ class TodosTool(Tool):
 
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
         params = TodosParams(**invocation.params)
+        actions = params.action.lower()
 
-        if params.action == "add":
+        if actions == "add":
             if not params.content:
                 return ToolResult.error_result("'content' is required to add a todo.")
             todo_id = str(uuid.uuid4())[:8]
@@ -45,7 +46,7 @@ class TodosTool(Tool):
                 metadata={"id": todo_id, "count": len(self._todos)},
             )
 
-        if params.action == "complete":
+        elif actions == "complete":
             if not params.id:
                 return ToolResult.error_result("'id' is required to complete a todo.")
             removed = self._todos.pop(params.id, None)
@@ -56,17 +57,20 @@ class TodosTool(Tool):
                 metadata={"count": len(self._todos)},
             )
 
-        if params.action == "clear":
+        elif actions == "clear":
             count = len(self._todos)
             self._todos.clear()
             return ToolResult.success_result(
                 f"Cleared {count} todo(s).", metadata={"cleared": count}
             )
 
-        # list
-        return ToolResult.success_result(
-            self._render(), metadata={"count": len(self._todos)}
-        )
+        elif actions == "list":
+            return ToolResult.success_result(
+                self._render(), metadata={"count": len(self._todos)}
+            )
+
+        else:
+            return ToolResult.error_result(f"Unknown action: {actions}")
 
     def _render(self) -> str:
         if not self._todos:

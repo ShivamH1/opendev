@@ -28,7 +28,7 @@ graph TD
 - **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
-- **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM (containing platform specs, active environment variables, safety instructions, user/developer instructions, and workspace-scoped rules).
+- **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM. It maps active tool definitions to generate a **Tool Usage Guidelines** section and appends persistent preferences retrieved from **User Memory** to guide the model's behavior.
 - **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
 - **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
 - **Utility Layer (`utils/`)**: Provides path resolution and directory validation (`paths.py`), token counting and text truncation (`text.py`), and unified agent/config exception wrappers (`errors.py`).
@@ -223,10 +223,15 @@ OpenDev supports a flexible, multi-tiered configuration system leveraging Pydant
 
 ### Hierarchical Settings Merging
 Settings are loaded and resolved in order of precedence:
-1. **User Global Config**: Loaded from the standard OS configuration directory (e.g. `%APPDATA%\OpenDev\config.toml` on Windows) via `platformdirs`.
-2. **Project Local Config**: Loaded from `.OpenDev/config.toml` within the current workspace. This overrides global configuration values.
+1. **User Global Config**: Loaded from the standard OS configuration directory (e.g. `%APPDATA%\opendev\config.toml` on Windows) via `platformdirs`.
+2. **Project Local Config**: Loaded from `.opendev/config.toml` within the current workspace. This overrides global configuration values.
 3. **Environment Variables**: Managed using `dotenv`. Credentials like `API_KEY` and `BASE_URL` are kept in `.env` and read dynamically.
 4. **Command Line Options**: Flags like `--cwd` or `-c` override the target directory.
+
+### Persistent Application Data Directory
+OpenDev uses a standard platform-specific data directory for storing persistent runtime artifacts:
+- **Location**: Resolved via `platformdirs.user_data_dir("opendev")` (e.g. `%LOCALAPPDATA%\opendev` on Windows).
+- **Usage**: Used to store files like the persistent `user_memory.json` compiled by the `memory` tool.
 
 ### Automatic Rules Discovery (`AGENTS.md`)
 If no developer instructions are explicitly defined in the TOML configuration files, OpenDev automatically looks for a project-scoped `AGENTS.md` file in the current working directory. The file contents are loaded and appended to the LLM system prompt.
@@ -261,4 +266,5 @@ OpenDev comes with a collection of standard tools registered by default in the s
 | `web_search` | `WebSearchTool` | `NETWORK` | Performs search engine queries using the `ddgs` (DuckDuckGo Search) library. |
 | `web_fetch` | `WebFetchTool` | `NETWORK` | Fetches webpage contents via HTTP/HTTPS text requests. |
 | `todos` | `TodosTool` | `MEMORY` | Manages a task checklist to monitor agent progress in multi-step sessions. |
+| `memory` | `MemoryTool` | `MEMORY` | Stores and retrieves persistent memories (e.g. user preferences, notes) in `user_memory.json`. |
 
