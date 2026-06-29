@@ -10,19 +10,28 @@ The system is decoupled into logical layers to isolate networking, state, execut
 
 ```mermaid
 graph TD
-    CLI[main.py CLI / TUI] <--> |Yields AgentEvents| Agent[agent.py Agent]
-    Agent <--> |Messages & Tool Results| Context[manager.py ContextManager]
-    Agent <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
-    Agent --> |chat_completion| Client[llm_client.py LLMClient]
-    Client <--> |Unified StreamEvents| Agent
+    Loader[loader.py ConfigLoader] --> |Config| CLI[main.py CLI / TUI]
+    CLI <--> |Yields AgentEvents| Agent[agent.py Agent]
+    Agent --> |Drives Turns| Session[session.py Session]
+    Session <--> |Messages & Tool Results| Context[manager.py ContextManager]
+    Session <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
+    Session --> |chat_completion| Client[llm_client.py LLMClient]
+    Client <--> |Unified StreamEvents| Session
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
+    Builtins --> |Verify Command| Safety[safety/commands.py Safety]
+    Context --> |get_system_prompt| Prompts[prompts/system.py PromptManager]
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
-- **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop, translates low-level network packets to high-level events, executes tool invocations, and updates the conversation history.
+- **Configuration Layer (`config/config.py`, `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
+- **Agent Layer (`agent.py`, `agent/events.py`)**: The central coordinator. It runs the main lifecycle loop (the agentic loop), driving the turns of the conversation within the given `Session`, and translating low-level streaming events into high-level agent events.
+- **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
+- **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM. It maps active tool definitions to generate a **Tool Usage Guidelines** section and appends persistent preferences retrieved from **User Memory** to guide the model's behavior.
 - **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
+- **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
+- **Utility Layer (`utils/`)**: Provides path resolution and directory validation (`paths.py`), token counting and text truncation (`text.py`), and unified agent/config exception wrappers (`errors.py`).
 
 ---
 
@@ -97,16 +106,23 @@ Query LLM Client ──► Are Tool Calls Requested? ──► [No] ──► En
 ### The Code Loop (`agent.py`)
 To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` structure:
 
-1. **Query LLM**: Call `chat_completion` using the current conversation history.
-2. **Accumulate Events**:
+1. **Increment Turn**: Increment the session's turn count and update the update timestamp (`session.increment_count()`).
+2. **Query LLM**: Call `chat_completion` using the session's context manager.
+3. **Accumulate Events**:
    - Stream `TEXT_DELTA` (answering text) or `TOOL_CALL_START` / `TOOL_CALL_DELTA` (arguments) to the UI.
    - Accumulate any completed `ToolCall`s in a local list.
-3. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `ContextManager`.
-4. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
-5. **Tool Execution**:
-   - For each requested tool call, run `tool_registry.invoke(name, arguments, cwd)`.
-   - Record the outcome in `ContextManager` as a `"role": "tool"` message containing the matching `tool_call_id`.
-6. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
+4. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `session.context_manager`.
+5. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
+6. **Tool Execution**:
+   - For each requested tool call, run `session.tool_registry.invoke(name, arguments, cwd)`.
+   - Record the outcome in `session.context_manager` as a `"role": "tool"` message containing the matching `tool_call_id`.
+7. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
+
+### Interactive CLI Loop (`main.py`)
+To allow users to carry out multi-turn conversations with the agent interactively in the terminal, we introduced `run_interactive()`. It:
+- Prompts the user with a dynamic shell line (`>`).
+- Processes user messages sequentially, sending them through the main `Agent` pipeline.
+- Gracefully handles exit requests via `/exit` or terminal EOF (`Ctrl+D`), and formats keyboard interrupts (`Ctrl+C`) cleanly.
 
 ---
 
@@ -179,6 +195,10 @@ Postpones evaluation of type annotations, enabling methods inside a class to ref
 When defining function signatures in utilities that might be called with positional arguments (like `truncate_text`), placing optional arguments with default values *before* non-default arguments raises a `SyntaxError`.
 - **Takeaway**: Always place positional/non-default arguments first, followed by optional parameters with defaults. If a parameter becomes optional later (e.g. `model`), reorder the signature or supply defaults appropriately to avoid breaking existing positional invocations.
 
+### 7. Structured File Diffing (`FileDiff`)
+Instead of each write/edit tool implementing ad-hoc and redundant unified diff rendering strings, we introduce a structured `FileDiff` dataclass in the base tool definitions.
+- **Benefits**: Simplifies file tools, standardizes truncation bounds (max 400 lines), and encapsulates new file vs deletion states (represented with `/dev/null`). Exposes `diff` directly as a structured property of `ToolResult` for IDEs or TUIs to inspect and render.
+
 ---
 
 ## 7. Multi-Turn Run Safeguards, Usage Aggregation, and Provider-Agnostic Parsing
@@ -189,8 +209,62 @@ Since agents run in a `while True:` loop executing tools and feeding responses b
 
 ### 2. Usage Aggregation across Multiple Completion Turns
 Each agent cycle query to the LLM (e.g., tool requests, followed by the final text summary) counts as a distinct completion query with its own token usage payload. To calculate the *actual* total cost of the agent request, usage must be aggregated over all loops.
-- **Solution**: We listen for the client's `StreamEventType.MESSAGE_COMPLETE` events, extract the usage from each completion turn, and accumulate it to `self._total_usage` using our overloaded `+` operator. The aggregated usage is finally yielded to the user in `AgentEvent.agent_end`.
+- **Solution**: We listen for the client's `StreamEventType.MESSAGE_COMPLETE` events, extract the usage from each completion turn, and accumulate it to `self.session._total_usage` using our overloaded `+` operator. The aggregated usage is finally yielded to the user in `AgentEvent.agent_end`.
 
 ### 3. Provider-Agnostic Usage Parsing (Safe Attribute Extraction)
 Different LLM providers (and different models behind OpenRouter) return varying JSON structures for token statistics. For example, some models return `prompt_tokens_details` as `null` or omit it entirely, which raises an `AttributeError` when trying to read `.cached_tokens`.
 - **Solution**: We isolate the usage construction in a static helper `_build_usage(usage: Any) -> TokenUsage`, using `getattr(details, "cached_tokens", 0) or 0` to safely access nested parameters with default fallbacks. This guarantees that model/provider changes do not crash the agent stream parser.
+
+---
+
+## 8. Configuration Management & Workspace Customization
+
+OpenDev supports a flexible, multi-tiered configuration system leveraging Pydantic schemas, TOML files, and automatic rules discovery.
+
+### Hierarchical Settings Merging
+Settings are loaded and resolved in order of precedence:
+1. **User Global Config**: Loaded from the standard OS configuration directory (e.g. `%APPDATA%\opendev\config.toml` on Windows) via `platformdirs`.
+2. **Project Local Config**: Loaded from `.opendev/config.toml` within the current workspace. This overrides global configuration values.
+3. **Environment Variables**: Managed using `dotenv`. Credentials like `API_KEY` and `BASE_URL` are kept in `.env` and read dynamically.
+4. **Command Line Options**: Flags like `--cwd` or `-c` override the target directory.
+
+### Persistent Application Data Directory
+OpenDev uses a standard platform-specific data directory for storing persistent runtime artifacts:
+- **Location**: Resolved via `platformdirs.user_data_dir("opendev")` (e.g. `%LOCALAPPDATA%\opendev` on Windows).
+- **Usage**: Used to store files like the persistent `user_memory.json` compiled by the `memory` tool.
+
+### Automatic Rules Discovery (`AGENTS.md`)
+If no developer instructions are explicitly defined in the TOML configuration files, OpenDev automatically looks for a project-scoped `AGENTS.md` file in the current working directory. The file contents are loaded and appended to the LLM system prompt.
+
+### Pydantic Validation & Custom Error Handling
+- **`Config` Schema**: Built using Pydantic `BaseModel`. Ensures type safety, provides default values (e.g., maximum turns limit, context windows, default model name, and temperature range limits `0.0 <= temp <= 2.0`), and resolves fields at construction.
+- **Custom Exceptions (`utils/errors.py`)**:
+  - `AgentError`: Custom base exception that prints key-value diagnostic metadata and traces the root cause.
+  - `ConfigError`: Specialised exception for tracking broken TOML syntax, unreadable config paths, or validation failures, ensuring clean diagnostic output to the terminal without raw tracebacks.
+
+### Subprocess Shell Environment Policy
+To prevent inadvertent leakage of API keys, authentication tokens, passwords, and sensitive credentials to subprocesses launched by the `shell` tool:
+- **`ShellEnvironmentPolicy`**: A Pydantic sub-model of the core `Config` that controls environment variables inheritance.
+- **Default Exclusions**: Variables matching patterns like `*KEY*`, `*TOKEN*`, `*SECRET*`, or `*PASSWORD*` are automatically stripped.
+- **Custom Variables**: Supports adding or overriding specific environment variables inside `set_vars`.
+
+---
+
+## 9. Built-in Tools Reference
+
+OpenDev comes with a collection of standard tools registered by default in the system:
+
+| Tool Name | Class | Kind | Description |
+|---|---|---|---|
+| `read_file` | `ReadFileTool` | `READ` | Reads a file's content (supports line range slicing, token counts, and auto-truncation). |
+| `write_file` | `WriteFileTool` | `WRITE` | Writes full content to a file, creating directories if needed. Returns a `FileDiff`. |
+| `edit` | `EditTool` | `WRITE` | Replaces a unique substring in an existing file. Returns a `FileDiff`. |
+| `shell` | `ShellTool` | `SHELL` | Runs shell commands with a 120s timeout. Sanitises environment variables and blocks destructive commands. |
+| `list_dir` | `ListDirTool` | `READ` | Lists contents of a directory (directories first). |
+| `grep` | `GrepTool` | `READ` | Recursively searches for regex patterns within file contents. |
+| `glob` | `GlobTool` | `READ` | Finds files matching a glob pattern (e.g. `**/*.py`). |
+| `web_search` | `WebSearchTool` | `NETWORK` | Performs search engine queries using the `ddgs` (DuckDuckGo Search) library. |
+| `web_fetch` | `WebFetchTool` | `NETWORK` | Fetches webpage contents via HTTP/HTTPS text requests. |
+| `todos` | `TodosTool` | `MEMORY` | Manages a task checklist to monitor agent progress in multi-step sessions. |
+| `memory` | `MemoryTool` | `MEMORY` | Stores and retrieves persistent memories (e.g. user preferences, notes) in `user_memory.json`. |
+

@@ -6,16 +6,34 @@ import os
 class ModelConfig(BaseModel):
     # Resolved at construction time (after .env is loaded), not at import.
     name: str = Field(default_factory=lambda: os.getenv("MODEL_NAME", ""))
-    temperature: float = Field(default=1, ge=0.0, le=2.0)
-    context_window: int = 256_000
+    temperature: float = Field(default=1.0, ge=0.0, le=2.0)
+    context_window: int = Field(default=256_000, gt=0)
+
+
+class ShellEnvironmentPolicy(BaseModel):
+    """Controls which environment variables shell commands inherit.
+
+    By default, variables matching credential-shaped patterns (keys, tokens,
+    secrets) are stripped before a command runs so the agent never leaks them
+    to subprocesses.
+    """
+
+    ignore_default_excludes: bool = False
+    exclude_patterns: list[str] = Field(
+        default_factory=lambda: ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*"]
+    )
+    set_vars: dict[str, str] = Field(default_factory=dict)
 
 
 class Config(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     cwd: Path = Field(default_factory=Path.cwd)
+    shell_environment: ShellEnvironmentPolicy = Field(
+        default_factory=ShellEnvironmentPolicy
+    )
 
-    max_turns: int = 50
-    max_tool_output: int = 50_000
+    max_turns: int = Field(default=50, gt=0)
+    max_tool_output: int = Field(default=50_000, gt=0)
 
     developer_instructions: str | None = None
     user_instructions: str | None = None

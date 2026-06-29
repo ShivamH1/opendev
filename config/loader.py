@@ -7,7 +7,7 @@ except ModuleNotFoundError:  # pragma: no cover
 from pathlib import Path
 from dotenv import load_dotenv
 from config.config import Config
-from platformdirs import user_config_dir
+from platformdirs import user_config_dir, user_data_dir
 from utils.errors import ConfigError
 import logging
 
@@ -18,7 +18,11 @@ AGENT_MD_FILE = "AGENTS.md"
 
 
 def get_config_dir() -> Path:
-    return Path(user_config_dir("OpenDev"))
+    return Path(user_config_dir("opendev"))
+
+
+def get_data_dir() -> Path:
+    return Path(user_data_dir("opendev"))
 
 
 def get_system_config_path() -> Path:
@@ -41,7 +45,7 @@ def _parse_toml(path: Path):
 
 def _get_project_config(cwd: Path) -> Path | None:
     current = cwd.resolve()
-    agent_dir = current / ".OpenDev"
+    agent_dir = current / ".opendev"
 
     if agent_dir.is_dir():
         config_file = agent_dir / CONFIG_FILE_NAME

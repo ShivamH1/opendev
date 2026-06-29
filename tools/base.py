@@ -4,10 +4,14 @@ from pydantic import ValidationError
 from dataclasses import field
 from enum import Enum
 import abc
+import difflib
 from pydantic import BaseModel
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from dataclasses import dataclass
 from pathlib import Path
+
+if TYPE_CHECKING:
+    from config.config import Config
 
 
 class ToolKind(str, Enum):
@@ -17,6 +21,39 @@ class ToolKind(str, Enum):
     NETWORK = "network"
     MEMORY = "memory"
     MCP = "mcp"
+
+
+@dataclass
+class FileDiff:
+    """A unified diff of a single file change, produced by the write/edit tools."""
+
+    path: Path
+    old_content: str
+    new_content: str
+    is_new_file: bool = False
+    is_deletion: bool = False
+
+    MAX_LINES = 400
+
+    def to_diff(self) -> str:
+        if self.old_content == self.new_content:
+            return ""
+
+        old_lines = self.old_content.splitlines()
+        new_lines = self.new_content.splitlines()
+        old_name = "/dev/null" if self.is_new_file else f"a/{self.path}"
+        new_name = "/dev/null" if self.is_deletion else f"b/{self.path}"
+
+        lines = list(
+            difflib.unified_diff(
+                old_lines, new_lines, fromfile=old_name, tofile=new_name, lineterm=""
+            )
+        )
+        if len(lines) > self.MAX_LINES:
+            extra = len(lines) - self.MAX_LINES
+            lines = lines[: self.MAX_LINES]
+            lines.append(f"... [diff truncated, {extra} more lines]")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -32,6 +69,8 @@ class ToolResult:
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     truncated: bool = False
+    diff: FileDiff | None = None
+    exit_code: int | None = None
 
     @classmethod
     def error_result(cls, error: str, output: str = "", **kwargs: Any):
@@ -54,8 +93,8 @@ class Tool(abc.ABC):
     description: str = "Base Tool"
     kind: ToolKind = ToolKind.READ
 
-    def __init__(self) -> None:
-        pass
+    def __init__(self, config: Config) -> None:
+        self.config = config
 
     @property
     def schema(self) -> dict[str, Any] | type["BaseModel"]:
