@@ -12,16 +12,18 @@ The system is decoupled into logical layers to isolate networking, state, execut
 graph TD
     Loader[loader.py ConfigLoader] --> |Config| CLI[main.py CLI / TUI]
     CLI <--> |Yields AgentEvents| Agent[agent.py Agent]
-    Agent <--> |Messages & Tool Results| Context[manager.py ContextManager]
-    Agent <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
-    Agent --> |chat_completion| Client[llm_client.py LLMClient]
-    Client <--> |Unified StreamEvents| Agent
+    Agent --> |Drives Turns| Session[session.py Session]
+    Session <--> |Messages & Tool Results| Context[manager.py ContextManager]
+    Session <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
+    Session --> |chat_completion| Client[llm_client.py LLMClient]
+    Client <--> |Unified StreamEvents| Session
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
 - **Configuration Layer (`config/config.py`, `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
-- **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop, translates low-level network packets to high-level events, executes tool invocations, and updates the conversation history.
+- **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop (the agentic loop), driving the turns of the conversation within the given `Session`, and translating low-level streaming events into high-level agent events.
+- **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
 - **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
@@ -99,16 +101,17 @@ Query LLM Client ──► Are Tool Calls Requested? ──► [No] ──► En
 ### The Code Loop (`agent.py`)
 To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` structure:
 
-1. **Query LLM**: Call `chat_completion` using the current conversation history.
-2. **Accumulate Events**:
+1. **Increment Turn**: Increment the session's turn count and update the update timestamp (`session.increment_count()`).
+2. **Query LLM**: Call `chat_completion` using the session's context manager.
+3. **Accumulate Events**:
    - Stream `TEXT_DELTA` (answering text) or `TOOL_CALL_START` / `TOOL_CALL_DELTA` (arguments) to the UI.
    - Accumulate any completed `ToolCall`s in a local list.
-3. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `ContextManager`.
-4. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
-5. **Tool Execution**:
-   - For each requested tool call, run `tool_registry.invoke(name, arguments, cwd)`.
-   - Record the outcome in `ContextManager` as a `"role": "tool"` message containing the matching `tool_call_id`.
-6. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
+4. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `session.context_manager`.
+5. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
+6. **Tool Execution**:
+   - For each requested tool call, run `session.tool_registry.invoke(name, arguments, cwd)`.
+   - Record the outcome in `session.context_manager` as a `"role": "tool"` message containing the matching `tool_call_id`.
+7. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
 
 ### Interactive CLI Loop (`main.py`)
 To allow users to carry out multi-turn conversations with the agent interactively in the terminal, we introduced `run_interactive()`. It:
@@ -197,7 +200,7 @@ Since agents run in a `while True:` loop executing tools and feeding responses b
 
 ### 2. Usage Aggregation across Multiple Completion Turns
 Each agent cycle query to the LLM (e.g., tool requests, followed by the final text summary) counts as a distinct completion query with its own token usage payload. To calculate the *actual* total cost of the agent request, usage must be aggregated over all loops.
-- **Solution**: We listen for the client's `StreamEventType.MESSAGE_COMPLETE` events, extract the usage from each completion turn, and accumulate it to `self._total_usage` using our overloaded `+` operator. The aggregated usage is finally yielded to the user in `AgentEvent.agent_end`.
+- **Solution**: We listen for the client's `StreamEventType.MESSAGE_COMPLETE` events, extract the usage from each completion turn, and accumulate it to `self.session._total_usage` using our overloaded `+` operator. The aggregated usage is finally yielded to the user in `AgentEvent.agent_end`.
 
 ### 3. Provider-Agnostic Usage Parsing (Safe Attribute Extraction)
 Different LLM providers (and different models behind OpenRouter) return varying JSON structures for token statistics. For example, some models return `prompt_tokens_details` as `null` or omit it entirely, which raises an `AttributeError` when trying to read `.cached_tokens`.
