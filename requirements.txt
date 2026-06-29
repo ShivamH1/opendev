@@ -4,3 +4,5 @@ click
 rich
 tiktoken
 pydantic
+platformdirs
+tomli

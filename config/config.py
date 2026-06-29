@@ -1,0 +1,73 @@
+from pathlib import Path
+from pydantic import BaseModel, Field
+import os
+
+
+class ModelConfig(BaseModel):
+    # Resolved at construction time (after .env is loaded), not at import.
+    name: str = Field(default_factory=lambda: os.getenv("MODEL_NAME", ""))
+    temperature: float = Field(default=1, ge=0.0, le=2.0)
+    context_window: int = 256_000
+
+
+class Config(BaseModel):
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    cwd: Path = Field(default_factory=Path.cwd)
+
+    max_turns: int = 50
+    max_tool_output: int = 50_000
+
+    developer_instructions: str | None = None
+    user_instructions: str | None = None
+
+    debug: bool = False
+
+    @property
+    def api_key(self) -> str | None:
+        return os.environ.get("API_KEY")
+
+    @property
+    def base_url(self) -> str | None:
+        return os.environ.get("BASE_URL")
+
+    @property
+    def model_name(self) -> str:
+        return self.model.name
+
+    @model_name.setter
+    def model_name(self, value: str) -> None:
+        self.model.name = value
+
+    @property
+    def temperature(self) -> float:
+        return self.model.temperature
+
+    @temperature.setter
+    def temperature(self, value: float) -> None:
+        self.model.temperature = value
+
+    @property
+    def context_window(self) -> int:
+        return self.model.context_window
+
+    @context_window.setter
+    def context_window(self, value: int) -> None:
+        self.model.context_window = value
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+
+        if not self.api_key:
+            errors.append("API_KEY environment variable is not set")
+        if not self.base_url:
+            errors.append("BASE_URL environment variable is not set")
+        if not self.model_name:
+            errors.append("MODEL_NAME environment variable is not set")
+        if not self.cwd.exists():
+            errors.append(f"Working directory does not exist: {self.cwd}")
+        if not self.cwd.is_dir():
+            errors.append(f"Working directory is not a directory: {self.cwd}")
+        if not self.cwd.is_absolute():
+            errors.append(f"Working directory is not absolute: {self.cwd}")
+
+        return errors

@@ -5,25 +5,20 @@ import asyncio
 from openai import RateLimitError, APIError, APIConnectionError, AsyncOpenAI
 from typing import AsyncGenerator, Any
 from client.response import StreamEventType, StreamEvent, TextDelta, TokenUsage
-import os
-from dotenv import load_dotenv
-
-load_dotenv()
-
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL")
+from config.config import Config
 
 
 class LLMClient:
-    def __init__(self) -> None:
+    def __init__(self, config: Config) -> None:
+        self._config = config
         self._client: AsyncOpenAI | None = None
         self._max_retries: int = 3
 
     def get_client(self) -> AsyncOpenAI:
         if self._client is None:
             self._client = AsyncOpenAI(
-                base_url=OPENROUTER_BASE_URL,
-                api_key=OPENROUTER_API_KEY,
+                base_url=self._config.base_url,
+                api_key=self._config.api_key,
             )
         return self._client
 
@@ -69,9 +64,10 @@ class LLMClient:
         client = self.get_client()
 
         kwargs = {
-            "model": "openrouter/free",
+            "model": self._config.model_name,
             "messages": messages,
             "stream": stream,
+            "temperature": self._config.temperature,
         }
 
         if tools:
