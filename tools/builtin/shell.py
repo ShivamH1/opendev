@@ -5,32 +5,9 @@ import sys
 
 from pydantic import BaseModel, Field
 
+from safety.commands import find_dangerous_pattern
 from tools.base import Tool, ToolInvocation, ToolKind, ToolResult
 from utils.paths import resolve_path
-
-# Substrings that, if present in a command, are refused outright.
-DANGEROUS_PATTERNS = (
-    "rm -rf /",
-    "rm -rf /*",
-    "rm -rf ~",
-    "rm -rf .",
-    "dd if=/dev/zero",
-    "dd if=/dev/random",
-    "mkfs",
-    "fdisk",
-    "parted",
-    "chmod 777 /",
-    "chmod -r 777",
-    "shutdown",
-    "reboot",
-    "halt",
-    "poweroff",
-    "init 0",
-    "init 6",
-    ":(){:|:&};:",  # fork bomb, whitespace-stripped form
-    "> /dev/sda",
-    "format c:",
-)
 
 # Cap raw output before tokenization to avoid pathological cost on huge dumps.
 MAX_OUTPUT_BYTES = 100 * 1024
@@ -68,7 +45,7 @@ class ShellTool(Tool):
         if not command:
             return ToolResult.error_result("Empty command.")
 
-        blocked = self._is_dangerous(command)
+        blocked = find_dangerous_pattern(command)
         if blocked:
             return ToolResult.error_result(
                 f"Refused to run a potentially destructive command (matched '{blocked}').",
@@ -125,11 +102,14 @@ class ShellTool(Tool):
 
         output = stdout
         if stderr.strip():
-            output = f"{output}\n--- stderr ---\n{stderr}" if output else stderr
+            output = f"{output}
+--- stderr ---
+{stderr}" if output else stderr
 
         truncated = False
         if len(output) > MAX_OUTPUT_BYTES:
-            output = output[:MAX_OUTPUT_BYTES] + "\n... [output truncated]"
+            output = output[:MAX_OUTPUT_BYTES] + "
+... [output truncated]"
             truncated = True
 
         if not output.strip():
@@ -142,14 +122,6 @@ class ShellTool(Tool):
             truncated=truncated,
             metadata={"exit_code": exit_code, "command": command},
         )
-
-    def _is_dangerous(self, command: str) -> str | None:
-        normalized = command.lower()
-        compact = normalized.replace(" ", "")
-        for pattern in DANGEROUS_PATTERNS:
-            if pattern in normalized or pattern.replace(" ", "") in compact:
-                return pattern
-        return None
 
     def _kill(self, process: asyncio.subprocess.Process) -> None:
         try:
