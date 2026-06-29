@@ -18,15 +18,20 @@ graph TD
     Session --> |chat_completion| Client[llm_client.py LLMClient]
     Client <--> |Unified StreamEvents| Session
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
+    Builtins --> |Verify Command| Safety[safety/commands.py Safety]
+    Context --> |get_system_prompt| Prompts[prompts/system.py PromptManager]
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
 - **Configuration Layer (`config/config.py`, `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
-- **Agent Layer (`agent.py`)**: The central coordinator. It runs the main lifecycle loop (the agentic loop), driving the turns of the conversation within the given `Session`, and translating low-level streaming events into high-level agent events.
+- **Agent Layer (`agent.py`, `agent/events.py`)**: The central coordinator. It runs the main lifecycle loop (the agentic loop), driving the turns of the conversation within the given `Session`, and translating low-level streaming events into high-level agent events.
 - **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
+- **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM (containing platform specs, active environment variables, safety instructions, user/developer instructions, and workspace-scoped rules).
 - **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
+- **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
+- **Utility Layer (`utils/`)**: Provides path resolution and directory validation (`paths.py`), token counting and text truncation (`text.py`), and unified agent/config exception wrappers (`errors.py`).
 
 ---
 
@@ -190,6 +195,10 @@ Postpones evaluation of type annotations, enabling methods inside a class to ref
 When defining function signatures in utilities that might be called with positional arguments (like `truncate_text`), placing optional arguments with default values *before* non-default arguments raises a `SyntaxError`.
 - **Takeaway**: Always place positional/non-default arguments first, followed by optional parameters with defaults. If a parameter becomes optional later (e.g. `model`), reorder the signature or supply defaults appropriately to avoid breaking existing positional invocations.
 
+### 7. Structured File Diffing (`FileDiff`)
+Instead of each write/edit tool implementing ad-hoc and redundant unified diff rendering strings, we introduce a structured `FileDiff` dataclass in the base tool definitions.
+- **Benefits**: Simplifies file tools, standardizes truncation bounds (max 400 lines), and encapsulates new file vs deletion states (represented with `/dev/null`). Exposes `diff` directly as a structured property of `ToolResult` for IDEs or TUIs to inspect and render.
+
 ---
 
 ## 7. Multi-Turn Run Safeguards, Usage Aggregation, and Provider-Agnostic Parsing
@@ -227,3 +236,29 @@ If no developer instructions are explicitly defined in the TOML configuration fi
 - **Custom Exceptions (`utils/errors.py`)**:
   - `AgentError`: Custom base exception that prints key-value diagnostic metadata and traces the root cause.
   - `ConfigError`: Specialised exception for tracking broken TOML syntax, unreadable config paths, or validation failures, ensuring clean diagnostic output to the terminal without raw tracebacks.
+
+### Subprocess Shell Environment Policy
+To prevent inadvertent leakage of API keys, authentication tokens, passwords, and sensitive credentials to subprocesses launched by the `shell` tool:
+- **`ShellEnvironmentPolicy`**: A Pydantic sub-model of the core `Config` that controls environment variables inheritance.
+- **Default Exclusions**: Variables matching patterns like `*KEY*`, `*TOKEN*`, `*SECRET*`, or `*PASSWORD*` are automatically stripped.
+- **Custom Variables**: Supports adding or overriding specific environment variables inside `set_vars`.
+
+---
+
+## 9. Built-in Tools Reference
+
+OpenDev comes with a collection of standard tools registered by default in the system:
+
+| Tool Name | Class | Kind | Description |
+|---|---|---|---|
+| `read_file` | `ReadFileTool` | `READ` | Reads a file's content (supports line range slicing, token counts, and auto-truncation). |
+| `write_file` | `WriteFileTool` | `WRITE` | Writes full content to a file, creating directories if needed. Returns a `FileDiff`. |
+| `edit` | `EditTool` | `WRITE` | Replaces a unique substring in an existing file. Returns a `FileDiff`. |
+| `shell` | `ShellTool` | `SHELL` | Runs shell commands with a 120s timeout. Sanitises environment variables and blocks destructive commands. |
+| `list_dir` | `ListDirTool` | `READ` | Lists contents of a directory (directories first). |
+| `grep` | `GrepTool` | `READ` | Recursively searches for regex patterns within file contents. |
+| `glob` | `GlobTool` | `READ` | Finds files matching a glob pattern (e.g. `**/*.py`). |
+| `web_search` | `WebSearchTool` | `NETWORK` | Performs search engine queries using the `ddgs` (DuckDuckGo Search) library. |
+| `web_fetch` | `WebFetchTool` | `NETWORK` | Fetches webpage contents via HTTP/HTTPS text requests. |
+| `todos` | `TodosTool` | `MEMORY` | Manages a task checklist to monitor agent progress in multi-step sessions. |
+
