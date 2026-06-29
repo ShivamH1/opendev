@@ -14,11 +14,11 @@ class Session:
         self.context_manager = ContextManager(config)
         self.tool_registry = create_default_registry()
         self._total_usage: TokenUsage | None = None
-        self.session_id = str(uuid.uuid4())
-        self.created_at = datetime.now()
-        self.updated_at = datetime.now()
+        self.session_id: str = str(uuid.uuid4())
+        self.created_at: datetime = datetime.now()
+        self.updated_at: datetime = datetime.now()
 
-        self._turn_count = 0
+        self._turn_count: int = 0
 
     def increment_count(self) -> int:
         self._turn_count += 1
