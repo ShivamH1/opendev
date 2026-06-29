@@ -1,4 +1,5 @@
 import asyncio
+import fnmatch
 import os
 import signal
 import sys
@@ -58,7 +59,9 @@ class ShellTool(Tool):
         else:
             run_cwd = invocation.cwd
         if not run_cwd.exists() or not run_cwd.is_dir():
-            return ToolResult.error_result(f"Working directory does not exist: {run_cwd}")
+            return ToolResult.error_result(
+                f"Working directory does not exist: {run_cwd}"
+            )
 
         if sys.platform == "win32":
             shell_cmd = ["cmd.exe", "/c", command]
@@ -73,7 +76,7 @@ class ShellTool(Tool):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(run_cwd),
-                env=os.environ.copy(),
+                env=self._build_environment(),
                 **popen_kwargs,
             )
         except Exception as e:
@@ -102,14 +105,11 @@ class ShellTool(Tool):
 
         output = stdout
         if stderr.strip():
-            output = f"{output}
---- stderr ---
-{stderr}" if output else stderr
+            output = f"{output}\n--- stderr ---\n{stderr}" if output else stderr
 
         truncated = False
         if len(output) > MAX_OUTPUT_BYTES:
-            output = output[:MAX_OUTPUT_BYTES] + "
-... [output truncated]"
+            output = output[:MAX_OUTPUT_BYTES] + "\n... [output truncated]"
             truncated = True
 
         if not output.strip():
@@ -120,8 +120,30 @@ class ShellTool(Tool):
             output=output,
             error=None if exit_code == 0 else f"Command exited with code {exit_code}",
             truncated=truncated,
-            metadata={"exit_code": exit_code, "command": command},
+            exit_code=exit_code,
+            metadata={"command": command},
         )
+
+    def _build_environment(self) -> dict[str, str]:
+        """Build the subprocess environment, stripping credential-shaped vars.
+
+        Driven by config.shell_environment so the agent never leaks API keys,
+        tokens, or secrets to commands it runs.
+        """
+        env = os.environ.copy()
+        policy = self.config.shell_environment
+
+        if not policy.ignore_default_excludes:
+            for pattern in policy.exclude_patterns:
+                for key in [
+                    k for k in env if fnmatch.fnmatch(k.upper(), pattern.upper())
+                ]:
+                    del env[key]
+
+        if policy.set_vars:
+            env.update(policy.set_vars)
+
+        return env
 
     def _kill(self, process: asyncio.subprocess.Process) -> None:
         try:

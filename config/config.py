@@ -10,9 +10,27 @@ class ModelConfig(BaseModel):
     context_window: int = Field(default=256_000, gt=0)
 
 
+class ShellEnvironmentPolicy(BaseModel):
+    """Controls which environment variables shell commands inherit.
+
+    By default, variables matching credential-shaped patterns (keys, tokens,
+    secrets) are stripped before a command runs so the agent never leaks them
+    to subprocesses.
+    """
+
+    ignore_default_excludes: bool = False
+    exclude_patterns: list[str] = Field(
+        default_factory=lambda: ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*"]
+    )
+    set_vars: dict[str, str] = Field(default_factory=dict)
+
+
 class Config(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     cwd: Path = Field(default_factory=Path.cwd)
+    shell_environment: ShellEnvironmentPolicy = Field(
+        default_factory=ShellEnvironmentPolicy
+    )
 
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
