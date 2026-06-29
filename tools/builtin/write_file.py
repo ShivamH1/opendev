@@ -1,8 +1,6 @@
-import difflib
-
 from pydantic import BaseModel, Field
 
-from tools.base import Tool, ToolInvocation, ToolKind, ToolResult
+from tools.base import FileDiff, Tool, ToolInvocation, ToolKind, ToolResult
 from utils.paths import ensure_parent_directory, resolve_path
 
 
@@ -31,8 +29,6 @@ class WriteFileTool(Tool):
     kind = ToolKind.WRITE
     schema = WriteFileParams
 
-    MAX_DIFF_LINES = 400
-
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
         params = WriteFileParams(**invocation.params)
         path = resolve_path(invocation.cwd, params.path)
@@ -57,42 +53,28 @@ class WriteFileTool(Tool):
         except Exception as e:
             return ToolResult.error_result(f"Failed to write file: {e}")
 
-        diff = self._make_diff(old_content, params.content, str(path))
+        file_diff = FileDiff(
+            path=path,
+            old_content=old_content,
+            new_content=params.content,
+            is_new_file=not existed,
+        )
+        diff_text = file_diff.to_diff()
         line_count = len(params.content.splitlines())
         byte_count = len(params.content.encode("utf-8"))
 
         verb = "Created" if not existed else "Updated"
         output = f"{verb} {path} ({line_count} lines, {byte_count} bytes)"
-        if diff:
-            output += f"\n\n{diff}"
+        if diff_text:
+            output += f"\n\n{diff_text}"
 
         return ToolResult.success_result(
             output=output,
+            diff=file_diff,
             metadata={
                 "path": str(path),
                 "created": not existed,
                 "lines": line_count,
                 "bytes": byte_count,
-                "diff": diff,
             },
         )
-
-    def _make_diff(self, old: str, new: str, path: str) -> str:
-        if old == new:
-            return ""
-        diff_lines = list(
-            difflib.unified_diff(
-                old.splitlines(),
-                new.splitlines(),
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-                lineterm="",
-            )
-        )
-        if len(diff_lines) > self.MAX_DIFF_LINES:
-            shown = diff_lines[: self.MAX_DIFF_LINES]
-            shown.append(
-                f"... [diff truncated, {len(diff_lines) - self.MAX_DIFF_LINES} more lines]"
-            )
-            diff_lines = shown
-        return "\n".join(diff_lines)

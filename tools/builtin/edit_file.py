@@ -1,8 +1,6 @@
-import difflib
-
 from pydantic import BaseModel, Field
 
-from tools.base import Tool, ToolInvocation, ToolKind, ToolResult
+from tools.base import FileDiff, Tool, ToolInvocation, ToolKind, ToolResult
 from utils.paths import ensure_parent_directory, is_binary_file, resolve_path
 
 
@@ -41,8 +39,6 @@ class EditTool(Tool):
     kind = ToolKind.WRITE
     schema = EditParams
 
-    MAX_DIFF_LINES = 400
-
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
         params = EditParams(**invocation.params)
         path = resolve_path(invocation.cwd, params.path)
@@ -54,10 +50,17 @@ class EditTool(Tool):
             except Exception as e:
                 return ToolResult.error_result(f"Failed to create file: {e}")
 
-            diff = self._make_diff("", params.new_string, str(path))
+            file_diff = FileDiff(
+                path=path,
+                old_content="",
+                new_content=params.new_string,
+                is_new_file=True,
+            )
+            diff_text = file_diff.to_diff()
             return ToolResult.success_result(
-                output=f"Created {path}\n\n{diff}" if diff else f"Created {path}",
-                metadata={"path": str(path), "created": True, "diff": diff},
+                output=f"Created {path}\n\n{diff_text}" if diff_text else f"Created {path}",
+                diff=file_diff,
+                metadata={"path": str(path), "created": True},
             )
 
         if not path.exists():
@@ -110,19 +113,22 @@ class EditTool(Tool):
         except Exception as e:
             return ToolResult.error_result(f"Failed to write file: {e}")
 
-        diff = self._make_diff(old_content, new_content, str(path))
+        file_diff = FileDiff(
+            path=path, old_content=old_content, new_content=new_content
+        )
+        diff_text = file_diff.to_diff()
         line_delta = len(new_content.splitlines()) - len(old_content.splitlines())
         output = f"Edited {path} ({replaced} replacement(s), {line_delta:+d} lines)"
-        if diff:
-            output += f"\n\n{diff}"
+        if diff_text:
+            output += f"\n\n{diff_text}"
 
         return ToolResult.success_result(
             output=output,
+            diff=file_diff,
             metadata={
                 "path": str(path),
                 "replaced_count": replaced,
                 "line_delta": line_delta,
-                "diff": diff,
             },
         )
 
@@ -140,23 +146,3 @@ class EditTool(Tool):
                 preview = "\n".join(f"  {line}" for line in similar)
                 msg += f"\n\nLines containing '{term}':\n{preview}"
         return msg
-
-    def _make_diff(self, old: str, new: str, path: str) -> str:
-        if old == new:
-            return ""
-        diff_lines = list(
-            difflib.unified_diff(
-                old.splitlines(),
-                new.splitlines(),
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-                lineterm="",
-            )
-        )
-        if len(diff_lines) > self.MAX_DIFF_LINES:
-            shown = diff_lines[: self.MAX_DIFF_LINES]
-            shown.append(
-                f"... [diff truncated, {len(diff_lines) - self.MAX_DIFF_LINES} more lines]"
-            )
-            diff_lines = shown
-        return "\n".join(diff_lines)
