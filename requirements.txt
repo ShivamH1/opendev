@@ -6,3 +6,5 @@ tiktoken
 pydantic
 platformdirs
 tomli
+httpx
+ddgs
