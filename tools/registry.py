@@ -1,5 +1,4 @@
 from tools.builtin import get_all_builtin_tools
-from tools.builtin import ReadFileTool
 from tools.base import ToolInvocation
 from tools.base import ToolResult
 from pathlib import Path
