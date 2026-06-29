@@ -28,8 +28,8 @@ class TodosTool(Tool):
     kind = ToolKind.MEMORY
     schema = TodosParams
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, config) -> None:
+        super().__init__(config)
         self._todos: dict[str, str] = {}
 
     async def execute(self, invocation: ToolInvocation) -> ToolResult:

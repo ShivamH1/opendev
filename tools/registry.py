@@ -1,10 +1,14 @@
+from __future__ import annotations
 from tools.builtin import get_all_builtin_tools
 from tools.base import ToolInvocation
 from tools.base import ToolResult
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import logging
 from tools.base import Tool
+
+if TYPE_CHECKING:
+    from config.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -71,10 +75,10 @@ class ToolRegistry:
             )
 
 
-def create_default_registry() -> ToolRegistry:
+def create_default_registry(config: Config) -> ToolRegistry:
     registry = ToolRegistry()
 
     for tool_class in get_all_builtin_tools():
-        registry.register_tool(tool_class())
+        registry.register_tool(tool_class(config))
 
     return registry
