@@ -198,6 +198,7 @@ class TUI:
         self._blocks: list[RenderableType] = []
         self._assistant: Text | None = None
         self._running: dict[str, int] = {}  # call_id -> block index
+        self._running_calls: dict[str, Any] = {}  # call_id -> tool_call (for interrupt)
 
         self._model = ""
         self._session_id = ""
@@ -208,6 +209,7 @@ class TUI:
 
         self._input_buffer = ""
         self._input_active = False
+        self._notice: str | None = None  # transient footer hint (e.g. exit prompt)
         self._tick = 0
 
         self._thinking = False
@@ -247,6 +249,16 @@ class TUI:
             self._ctx_total = ctx_total
         if cwd is not None:
             self._cwd = cwd
+
+    def set_notice(self, message: str | None) -> None:
+        """Show a transient hint on the footer (e.g. 'press ctrl+c again to exit')."""
+        self._notice = message
+        self._refresh()
+
+    def clear_notice(self) -> None:
+        if self._notice is not None:
+            self._notice = None
+            self._refresh()
 
     def start(self) -> None:
         if not self._is_tty or self._live is not None:
@@ -329,11 +341,19 @@ class TUI:
                 self._refresh()
                 continue
             elif key == readchar.key.CTRL_C:
+                if buf:
+                    # First, ^C just cancels the line being typed.
+                    buf.clear()
+                    self._input_buffer = ""
+                    self._refresh()
+                    continue
+                # Empty line: signal exit intent to the caller (twice to quit).
                 raise KeyboardInterrupt
             elif key == readchar.key.CTRL_D:
                 raise EOFError
             elif len(key) == 1 and key.isprintable():
                 buf.append(key)
+                self.clear_notice()  # any typing dismisses the exit hint
             self._input_buffer = "".join(buf)
             self._refresh()
 
@@ -399,6 +419,32 @@ class TUI:
                     c.print(f"[error]× {tc.name}: {res.error}[/error]")
         elif t == E.AGENT_ERROR:
             c.print(f"[error]Error: {d.get('error','')}[/error]")
+
+    def handle_interrupt(self) -> None:
+        """Reset live state after the user cancels an in-flight request."""
+        self._stop_thinking()
+        self._busy = False
+        self._assistant = None
+        self.clear_notice()
+
+        # Freeze any still-running tool rows into a static 'interrupted' state
+        # so their spinners stop animating.
+        for call_id, idx in list(self._running.items()):
+            tc = self._running_calls.get(call_id)
+            if tc is not None and 0 <= idx < len(self._blocks):
+                arg = self._primary_arg(getattr(tc, "arguments", None))
+                self._blocks[idx] = self._tool_row(
+                    tc.name, arg, Text("interrupted", style="amber2"),
+                    bar_style="amber2",
+                )
+        self._running.clear()
+        self._running_calls.clear()
+
+        if self._is_tty:
+            self._add(Text.assemble(("⊘ ", "amber2"), ("interrupted", "amber2")))
+            self._refresh()
+        else:
+            self.console.print("[amber2]⊘ interrupted[/amber2]")
 
     # ── thinking indicator ──────────────────────────────────────────────────
     def _start_thinking(self) -> None:
@@ -475,6 +521,7 @@ class TUI:
         row = self._tool_row(name, arg, spinner, bar_style="blue")
         idx = self._add(row)
         self._running[tool_call.call_id] = idx
+        self._running_calls[tool_call.call_id] = tool_call
 
     def _finish_tool(self, tool_call, result) -> None:
         if tool_call is None or result is None:
@@ -487,6 +534,7 @@ class TUI:
         row = self._tool_row(name, arg, summary, bar_style="green" if ok else "red")
 
         idx = self._running.pop(tool_call.call_id, None)
+        self._running_calls.pop(tool_call.call_id, None)
         if idx is not None and 0 <= idx < len(self._blocks):
             self._blocks[idx] = row
         else:
@@ -672,7 +720,9 @@ class TUI:
             left.append(h + "  ", style="dim")
 
         right = Text()
-        if self._scroll_offset > 0:
+        if self._notice:
+            right.append(self._notice, style="amber2")
+        elif self._scroll_offset > 0:
             right.append("↑ scrolled · PgDn/↓ latest", style="amber2")
         else:
             if self._model:
@@ -681,7 +731,7 @@ class TUI:
             right.append(self._ctx_label(), style="dim")
             right.append(" · ", style="faint")
             right.append("^c", style="amber")
-            right.append(" quit", style="faint")
+            right.append(" ^c quit", style="faint")
 
         status = Table.grid(expand=True)
         status.add_column(justify="left", ratio=1)

@@ -7,6 +7,7 @@ from agent.agent import Agent
 from agent.events import AgentEventType
 import asyncio
 import click
+import signal
 import sys
 
 console = get_console()
@@ -17,6 +18,8 @@ class CLI:
         self.config = config
         self.agent: Agent | None = None
         self.tui = TUI(console=console)
+        self._current_task: asyncio.Task | None = None
+        self._prev_sigint = None
 
     async def run_single(self, message: str) -> str | None:
         async with Agent(self.config) as agent:
@@ -34,22 +37,71 @@ class CLI:
             self.agent = agent
             self._init_status(agent)
             self.tui.start()
+            installed = self._install_sigint(asyncio.get_running_loop())
+            interrupt_armed = False
             try:
                 while True:
                     try:
                         user_input = await self.tui.read_input()
                     except KeyboardInterrupt:
-                        continue  # ^C clears the current input line
+                        # First ^C on an empty line arms exit; a second quits.
+                        if interrupt_armed:
+                            break
+                        interrupt_armed = True
+                        self.tui.set_notice("press ctrl+c again to exit")
+                        continue
                     except EOFError:
                         break
+                    if interrupt_armed:
+                        interrupt_armed = False
+                        self.tui.clear_notice()
                     if not user_input:
                         continue
                     if user_input in ("/exit", "/quit"):
                         break
-                    await self._process_message(user_input)
+                    # Run the request as a cancellable task so a single ^C
+                    # (delivered as SIGINT while processing) can stop it.
+                    self._current_task = asyncio.create_task(
+                        self._process_message(user_input)
+                    )
+                    try:
+                        await self._current_task
+                    except asyncio.CancelledError:
+                        self.agent.reconcile_interrupt()
+                        self.tui.handle_interrupt()
+                    finally:
+                        self._current_task = None
             finally:
+                self._restore_sigint(installed)
                 self.tui.stop()
                 console.print("[dim]Goodbye![/dim]")
+
+    def _install_sigint(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Route SIGINT (^C during processing) to cancelling the active request.
+
+        While reading input, readchar holds the console in raw mode and ^C
+        arrives as a key (handled there), so this only fires during a run.
+        """
+
+        def handler(signum, frame):
+            task = self._current_task
+            if task is not None and not task.done():
+                loop.call_soon_threadsafe(task.cancel)
+
+        try:
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, handler)
+            return True
+        except (ValueError, OSError):
+            return False  # not the main thread / platform unsupported
+
+    def _restore_sigint(self, installed: bool) -> None:
+        if not installed:
+            return
+        try:
+            signal.signal(signal.SIGINT, self._prev_sigint)
+        except (ValueError, OSError):
+            pass
 
     def _init_status(self, agent: Agent) -> None:
         session = getattr(agent, "session", None)
