@@ -1,3 +1,4 @@
+from ui.demo import run_demo
 from pathlib import Path
 from config.loader import load_config
 from config.config import Config
@@ -20,88 +21,54 @@ class CLI:
     async def run_single(self, message: str) -> str | None:
         async with Agent(self.config) as agent:
             self.agent = agent
-            return await self._process_message(message)
+            self._init_status(agent)
+            final = await self._process_message(message)
+            # Single-shot: no Live was started, so flush the rich transcript to
+            # the terminal so it persists in scrollback.
+            if self.tui.is_tty:
+                self.tui.print_blocks()
+            return final
 
     async def run_interactive(self) -> None:
         async with Agent(self.config) as agent:
             self.agent = agent
-
-            while True:
-                try:
-                    user_input = console.input("\n[user]>[/user] ").strip()
+            self._init_status(agent)
+            self.tui.start()
+            try:
+                while True:
+                    try:
+                        user_input = await self.tui.read_input()
+                    except KeyboardInterrupt:
+                        continue  # ^C clears the current input line
+                    except EOFError:
+                        break
                     if not user_input:
                         continue
-                    if user_input == "/exit":
+                    if user_input in ("/exit", "/quit"):
                         break
                     await self._process_message(user_input)
-                except KeyboardInterrupt:
-                    console.print("\n[dim]Use /exit to quit[/dim]")
-                except EOFError:
-                    break
+            finally:
+                self.tui.stop()
+                console.print("[dim]Goodbye![/dim]")
 
-            console.print("\n[dim]Goodbye![/dim]")
+    def _init_status(self, agent: Agent) -> None:
+        session = getattr(agent, "session", None)
+        self.tui.set_status(
+            model=self.config.model_name,
+            session_id=getattr(session, "session_id", "") if session else "",
+            ctx_total=self.config.context_window,
+            cwd=str(getattr(self.config, "cwd", "") or Path.cwd()),
+        )
 
     async def _process_message(self, message: str) -> str | None:
         if not self.agent:
             return None
 
-        assistant_stream = False
         final_response: str | None = None
-
         async for event in self.agent.run(message):
-            if event.type == AgentEventType.TEXT_DELTA:
-                content = event.data.get("content", "")
-                if not assistant_stream:
-                    self.tui.begin_assistant()
-                    assistant_stream = True
-                self.tui.stream_assistant_delta(content)
-            elif event.type == AgentEventType.TEXT_COMPLETE:
+            self.tui.handle_event(event)
+            if event.type == AgentEventType.TEXT_COMPLETE:
                 final_response = event.data.get("text_complete")
-                if assistant_stream:
-                    self.tui.end_assistant()
-                    assistant_stream = False
-            elif event.type == AgentEventType.TOOL_CALL_START:
-                if assistant_stream:
-                    self.tui.end_assistant()
-                    assistant_stream = False
-                name = event.data.get("name", "")
-                call_id = event.data.get("call_id", "")
-                console.print(f"\n[tool]Tool Call Start: {name} ({call_id})[/tool]")
-            elif event.type == AgentEventType.TOOL_CALL_DELTA:
-                pass
-            elif event.type == AgentEventType.TOOL_CALL_COMPLETE:
-                tool_call = event.data.get("tool_call")
-                if tool_call:
-                    console.print(f"  [dim]Arguments: {tool_call.arguments}[/dim]")
-            elif event.type == AgentEventType.TOOL_RUN_START:
-                tool_call = event.data.get("tool_call")
-                if tool_call:
-                    console.print(f"[info]Executing tool: {tool_call.name}...[/info]")
-            elif event.type == AgentEventType.TOOL_RUN_COMPLETE:
-                tool_call = event.data.get("tool_call")
-                result = event.data.get("result")
-                if tool_call and result:
-                    if result.success:
-                        console.print(
-                            f"[success]Tool completed successfully.[/success]"
-                        )
-                        console.print(
-                            f"[dim]Output preview:\n{result.output[:1000]}[/dim]"
-                        )
-                        if len(result.output) > 1000:
-                            console.print(
-                                f"  [dim]... (truncated {len(result.output) - 1000} chars)[/dim]"
-                            )
-                    else:
-                        console.print(
-                            f"[error]Tool execution failed: {result.error}[/error]"
-                        )
-            elif event.type == AgentEventType.AGENT_ERROR:
-                error = event.data.get("error", "Unknown Error")
-                details = event.data.get("details", {})
-                console.print(f"\n[error]Error: {error}\n")
-                if details:
-                    console.print(f"[details]Details: {details}\n")
 
         return final_response
 
@@ -114,7 +81,14 @@ class CLI:
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     help="Current working directory",
 )
-def main(prompt: str | None, cwd: str | None):
+@click.option(
+    "--demo", is_flag=True, help="Preview the terminal UI with sample content"
+)
+def main(prompt: str | None, cwd: str | None, demo: bool):
+    if demo:
+        run_demo()
+        return
+
     try:
         config = load_config(cwd)
     except Exception as e:

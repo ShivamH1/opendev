@@ -8,3 +8,4 @@ platformdirs
 tomli
 httpx
 ddgs
+readchar
