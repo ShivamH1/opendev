@@ -18,18 +18,21 @@ graph TD
     Session --> |chat_completion| Client[llm_client.py LLMClient]
     Client <--> |Unified StreamEvents| Session
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
+    Registry --> |Execute| SubAgent[subagents/subagents.py SubAgent]
+    SubAgent --> |Spawns & Runs| Agent
     Builtins --> |Verify Command| Safety[safety/commands.py Safety]
     Context --> |get_system_prompt| Prompts[prompts/system.py PromptManager]
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
-- **Configuration Layer (`config/config.py`, `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
+- **Configuration Layer ([config.py](file:///d:/Projects/OpenDev/config/config.py), `config/loader.py`)**: Loads TOML configurations from user-level and project-local directories, merges profiles, automatically reads workspace system instructions from `AGENTS.md`, and enforces Pydantic-based validation.
 - **Agent Layer (`agent.py`, `agent/events.py`)**: The central coordinator. It runs the main lifecycle loop (the agentic loop), driving the turns of the conversation within the given `Session`, and translating low-level streaming events into high-level agent events.
 - **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
 - **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM. It maps active tool definitions to generate a **Tool Usage Guidelines** section and appends persistent preferences retrieved from **User Memory** to guide the model's behavior.
-- **Tool Registry Layer (`tools/registry.py`, `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
+- **Tool Registry Layer ([registry.py](file:///d:/Projects/OpenDev/tools/registry.py), `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
+- **Subagents Layer ([subagents.py](file:///d:/Projects/OpenDev/subagents/subagents.py))**: Implements specialized assistant agents running recursively under isolated environments, enabling task delegation with restricted tool subsets and strict limits (e.g., codebase investigation and code review).
 - **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
 - **Utility Layer (`utils/`)**: Provides path resolution and directory validation (`paths.py`), token counting and text truncation (`text.py`), and unified agent/config exception wrappers (`errors.py`).
 
@@ -237,7 +240,7 @@ OpenDev uses a standard platform-specific data directory for storing persistent 
 If no developer instructions are explicitly defined in the TOML configuration files, OpenDev automatically looks for a project-scoped `AGENTS.md` file in the current working directory. The file contents are loaded and appended to the LLM system prompt.
 
 ### Pydantic Validation & Custom Error Handling
-- **`Config` Schema**: Built using Pydantic `BaseModel`. Ensures type safety, provides default values (e.g., maximum turns limit, context windows, default model name, and temperature range limits `0.0 <= temp <= 2.0`), and resolves fields at construction.
+- **`Config` Schema**: Built using Pydantic `BaseModel`. Ensures type safety, provides default values (e.g., maximum turns limit, context windows, default model name, temperature range limits `0.0 <= temp <= 2.0`, and `allowed_tools` list filter), and resolves fields at construction. Supports serialization via `.to_dict()`.
 - **Custom Exceptions (`utils/errors.py`)**:
   - `AgentError`: Custom base exception that prints key-value diagnostic metadata and traces the root cause.
   - `ConfigError`: Specialised exception for tracking broken TOML syntax, unreadable config paths, or validation failures, ensuring clean diagnostic output to the terminal without raw tracebacks.
@@ -267,4 +270,43 @@ OpenDev comes with a collection of standard tools registered by default in the s
 | `web_fetch` | `WebFetchTool` | `NETWORK` | Fetches webpage contents via HTTP/HTTPS text requests. |
 | `todos` | `TodosTool` | `MEMORY` | Manages a task checklist to monitor agent progress in multi-step sessions. |
 | `memory` | `MemoryTool` | `MEMORY` | Stores and retrieves persistent memories (e.g. user preferences, notes) in `user_memory.json`. |
+| `subagent_codebase_investigator` | `SubAgent` | `READ` | Specialized sub-agent that investigates codebase structure and patterns (read_file, grep, glob, list_dir). |
+| `subagent_code_reviewer` | `SubAgent` | `READ` | Specialized sub-agent that reviews code changes and provides feedback (read_file, glob, grep, list_dir). |
+
+---
+
+## 10. Subagents Architecture & Recursive Execution
+
+OpenDev supports task delegation through recursively spawned sub-agents. 
+
+### Concept
+A sub-agent is a specialized assistant configured to accomplish a specific sub-task or goal. From the perspective of the main agent, a sub-agent acts like a standard tool. The main agent invokes it by specifying a `goal` string parameter.
+
+### Core Implementation ([subagents.py](file:///d:/Projects/OpenDev/subagents/subagents.py))
+- **`SubAgentDefinition`**: A dataclass encapsulating the configuration parameters for a sub-agent, including:
+  - `name`: Identifier (prefixed with `subagent_` for tool registration).
+  - `description`: Decides the tool's description.
+  - `goal_prompt`: The specialized system prompt/persona instructions for the sub-agent.
+  - `allowed_tools`: Optional list of tools the sub-agent is permitted to invoke.
+  - `max_turns`: Maximum number of turns (defaults to 20).
+  - `timeout_seconds`: Timeout limit in seconds (defaults to 600).
+- **`SubAgent` class**: Inherits from `Tool` (imported from [base.py](file:///d:/Projects/OpenDev/tools/base.py)). It implements the schema `SubagentParams` (accepting a `goal: str`).
+  - When executed, `SubAgent.execute` spawns a new isolated `Agent` instance using a cloned config dict via `config.to_dict()`.
+  - The sub-agent's prompt is dynamically built, combining the sub-agent's specialized `goal_prompt` with the specific target `goal` task.
+  - The sub-agent executes asynchronously by consuming the `Agent.run()` generator event stream.
+  - It tracks deadlines, listens to progress/completion events (`AgentEventType.TOOL_CALL_START`, `AgentEventType.TEXT_COMPLETE`, `AgentEventType.AGENT_END`), catches errors, and formats the summary result into a structured text report returned as a `ToolResult`.
+
+### Sub-agent Isolation and Restrictions
+To ensure safe and predictable delegation, sub-agents are strictly bounded:
+1. **Tool Restriction**: If `allowed_tools` is defined, the tool registry filters and restricts the sub-agent to only those tools, preventing access to potentially destructive/unneeded tools like `shell` or `edit`.
+2. **Turn Limits**: Sub-agents default to a lower `max_turns` limit (typically 20 or 10 turns) than the main agent (default 50) to prevent infinite loops.
+3. **Timeout Guardrails**: Sub-agents monitor elapsed execution time and self-terminate if they exceed their timeout limit.
+
+### TUI Integration ([tui.py](file:///d:/Projects/OpenDev/ui/tui.py))
+The Text User Interface (TUI) includes visual and structural support for sub-agent runs:
+- **Visual Markers**: Spawning a sub-agent prints a distinct `⟂ spawned subagent <name>` message in `amber` color, noting the transition to the sub-agent's isolated context.
+- **Dynamic Tool Labels**: When a sub-agent runs, the TUI dynamically renders the tool label as `Agent` rather than displaying standard tool names.
+- **Primary Argument Resolution**: The sub-agent's `goal` parameter is prioritized in `_primary_arg()` to extract and display the target task directly in the TUI tool run line.
+- **Color Accent**: Sub-agent related logs and events are styled with `amber` accents for clear visual distinction.
+
 

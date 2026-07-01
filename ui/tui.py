@@ -142,6 +142,8 @@ def get_console() -> Console:
 
 
 def _accent(name: str) -> str:
+    if name.startswith("subagent_"):
+        return "amber"
     return _TOOL_ACCENT.get(name, "cyan")
 
 
@@ -409,6 +411,11 @@ class TUI:
         elif t == E.TOOL_RUN_START:
             tc = d.get("tool_call")
             if tc:
+                if tc.name.startswith("subagent_"):
+                    c.print(
+                        f"[dim]⟂ spawned subagent[/dim] "
+                        f"{tc.name[len('subagent_'):]}"
+                    )
                 c.print(f"[info]· running {tc.name}…[/info]")
         elif t == E.TOOL_RUN_COMPLETE:
             tc, res = d.get("tool_call"), d.get("result")
@@ -496,7 +503,10 @@ class TUI:
         bar_style: str,
     ) -> RenderableType:
         """A single compact tool line: ▌ Name  primary-arg … right-summary."""
-        label = _TOOL_LABEL.get(name, name[:6].title())
+        if name.startswith("subagent_"):
+            label = "Agent"
+        else:
+            label = _TOOL_LABEL.get(name, name[:6].title())
         accent = _accent(name)
         grid = Table.grid(expand=True, padding=(0, 1))
         grid.add_column(width=1, no_wrap=True)  # status bar
@@ -516,6 +526,8 @@ class TUI:
             return
         self._assistant = None
         name = tool_call.name
+        if name.startswith("subagent_"):
+            self._add(self._subagent_marker(name[len("subagent_"):]))
         arg = self._primary_arg(getattr(tool_call, "arguments", None))
         spinner = Spinner("dots", text=Text(" running…", style="blue"), style="blue")
         row = self._tool_row(name, arg, spinner, bar_style="blue")
@@ -552,7 +564,7 @@ class TUI:
             return None
         for key in (
             "path", "file_path", "command", "query",
-            "pattern", "url", "name", "key", "action",
+            "pattern", "url", "goal", "name", "key", "action",
         ):
             if arguments.get(key):
                 val = str(arguments[key])
@@ -783,15 +795,16 @@ class TUI:
         self._add(Text.assemble(("● ", "green"), (f"mcp · {servers} servers", "dim")))
         self._refresh()
 
-    def show_subagent(self, name: str) -> None:
-        self._add(
-            Text.assemble(
-                ("⟂ ", "amber"),
-                ("spawned subagent ", "dim"),
-                (name, "amber"),
-                ("  · isolated context", "faint"),
-            )
+    def _subagent_marker(self, display_name: str) -> Text:
+        return Text.assemble(
+            ("⟂ ", "amber"),
+            ("spawned subagent ", "dim"),
+            (display_name, "amber"),
+            ("  · isolated context", "faint"),
         )
+
+    def show_subagent(self, name: str) -> None:
+        self._add(self._subagent_marker(name))
         self._refresh()
 
     def show_compaction(self, note: str) -> None:
