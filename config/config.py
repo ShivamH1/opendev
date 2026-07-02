@@ -1,3 +1,4 @@
+from typing import Any
 from pathlib import Path
 from pydantic import BaseModel, Field
 import os
@@ -34,6 +35,10 @@ class Config(BaseModel):
 
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
+    allowed_tools: list[str] | None = Field(
+        None,
+        description="If set, only these tools will be available to the agent",
+    )
 
     developer_instructions: str | None = None
     user_instructions: str | None = None
@@ -89,3 +94,6 @@ class Config(BaseModel):
             errors.append(f"Working directory is not absolute: {self.cwd}")
 
         return errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")

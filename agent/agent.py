@@ -11,12 +11,14 @@ class Agent:
     def __init__(self, config: Config):
         self.config = config
         self.session: Session | None = Session(config)
+        self._pending_tool_calls: list[ToolCall] = []
 
     async def run(self, message: str):
         yield AgentEvent.agent_start(message)
 
         self.session.context_manager.add_user_message(message)
         self.session._total_usage = None
+        self._pending_tool_calls = []
 
         final_response: str | None = None
         async for event in self._agentic_loop():
@@ -85,6 +87,7 @@ class Agent:
                 content=response_text or None,
                 tool_calls=tool_calls or None,
             )
+            self._pending_tool_calls = list(tool_calls)
 
             if response_text:
                 yield AgentEvent.text_complete(response_text)
@@ -98,25 +101,43 @@ class Agent:
                     result = await self.session.tool_registry.invoke(
                         tc.name, tc.arguments or {}, cwd=cwd
                     )
-                    self.session.context_manager.add_tool_message(
-                        tool_call_id=tc.call_id,
-                        name=tc.name,
-                        content=(
-                            result.output
-                            if result.success
-                            else (result.error or "Unknown tool error")
-                        ),
+                    content = (
+                        result.output
+                        if result.success
+                        else (result.error or "Unknown tool error")
                     )
-                    yield AgentEvent.tool_run_complete(tc, result)
                 except Exception as e:
                     error_msg = f"Tool execution failed: {str(e)}"
                     result = ToolResult.error_result(error=error_msg, output=error_msg)
-                    self.session.context_manager.add_tool_message(
-                        tool_call_id=tc.call_id,
-                        name=tc.name,
-                        content=error_msg,
-                    )
-                    yield AgentEvent.tool_run_complete(tc, result)
+                    content = error_msg
+
+                self.session.context_manager.add_tool_message(
+                    tool_call_id=tc.call_id,
+                    name=tc.name,
+                    content=content,
+                )
+                self._pending_tool_calls = [
+                    t for t in self._pending_tool_calls if t.call_id != tc.call_id
+                ]
+                yield AgentEvent.tool_run_complete(tc, result)
+
+    def reconcile_interrupt(self) -> None:
+        """Make the conversation valid again after an interrupted run.
+
+        If the model asked for tools that never ran (the user cancelled mid
+        request), the assistant message has tool_calls with no matching tool
+        results — which most APIs reject on the next turn. Fill those with a
+        synthetic 'interrupted' result so the session can keep going.
+        """
+        if not self.session:
+            return
+        for tc in self._pending_tool_calls:
+            self.session.context_manager.add_tool_message(
+                tool_call_id=tc.call_id,
+                name=tc.name,
+                content="Tool call interrupted by the user before it completed.",
+            )
+        self._pending_tool_calls = []
 
     async def __aenter__(self) -> Agent:
         return self
