@@ -300,9 +300,38 @@ A sub-agent is a specialized assistant configured to accomplish a specific sub-t
   - It tracks deadlines, listens to progress/completion events (`AgentEventType.TOOL_CALL_START`, `AgentEventType.TEXT_COMPLETE`, `AgentEventType.AGENT_END`), catches errors, and formats the summary result into a structured text report returned as a `ToolResult`.
 
 ### User-defined Sub-agents & Overriding
-In addition to the built-in defaults (`codebase_investigator` and `code_reviewer`), OpenDev supports user-defined custom sub-agents loaded from the workspace directory (via `subagents.loader.load_user_subagent_definitions(config.cwd)`). 
-- Custom sub-agent configurations are placed in the `.opendev/` directory.
-- The registration order loads defaults first, meaning any user/project-defined sub-agent that matches a default's name will automatically override it.
+In addition to the built-in defaults (`codebase_investigator` and `code_reviewer`), OpenDev supports user-defined custom sub-agents loaded from disk (via [loader.py](file:///d:/Projects/OpenDev/subagents/loader.py)).
+
+#### File Locations
+Sub-agents are loaded from two directories (lowest precedence first):
+1. **Global**: `<user_config_dir>/agents/*.md` (shared across all projects, e.g. `%APPDATA%/opendev/agents/` on Windows).
+2. **Project-Local**: `<cwd>/.opendev/agents/*.md` (project-scoped, overrides global configurations).
+
+Later definitions with the same `name` replace earlier ones, meaning a project-local agent will override a global one or a built-in default if it shares the same name.
+
+#### File Format & Frontmatter Configuration
+Custom sub-agents are declared as Markdown (`.md`) files with a small YAML-style frontmatter block at the top:
+```markdown
+---
+name: security_auditor
+description: Audits code for security vulnerabilities and unsafe patterns
+tools: read_file, grep, glob, list_dir
+max_turns: 15
+timeout_seconds: 400
+---
+You are a meticulous application-security reviewer. Investigate the code for
+injection, authz, secret-handling, and unsafe-deserialization issues, and
+report each finding with a concrete `path:line` and a suggested fix.
+```
+
+- **Frontmatter Fields**:
+  - `name` (required): Unique identifier (prefixed with `subagent_` during registration).
+  - `description` (optional): Short explanation of what the sub-agent does.
+  - `tools` or `allowed_tools` (optional): Comma-separated list of permitted tools. If omitted or set to `all` / `*`, the sub-agent has access to all tools.
+  - `max_turns` (optional): Maximum number of iterations before self-termination (defaults to 20).
+  - `timeout_seconds` (optional): Execution time limit in seconds (defaults to 600).
+- **Body Prompt**: Everything after the closing `---` fence becomes the sub-agent's `goal_prompt` (system prompt). If the frontmatter fence is omitted, the entire file content is treated as the prompt.
+
 
 ### Step Tracking and Progress Metadata
 To give the caller insight into recursive sub-agent runs, the `SubAgent` tracks its execution history:
