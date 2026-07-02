@@ -152,12 +152,6 @@ def _shorten(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-# xterm mouse tracking: button-press events with SGR extended coordinates.
-_MOUSE_ON = "\x1b[?1000h\x1b[?1006h"
-_MOUSE_OFF = "\x1b[?1006l\x1b[?1000l"
-_HEADER_ROWS = 2  # header Layout size in _compose (body starts below it)
-
-
 # ── scrolling body ───────────────────────────────────────────────────────────
 class _ScrollBody:
     """Renders a window into the growing transcript. Anchored to the bottom
@@ -169,20 +163,15 @@ class _ScrollBody:
 
     def __rich_console__(self, console: Console, options):
         blocks = self.tui._render_blocks()
-        height = options.height or console.height
-        render_opts = options.update(height=None)
-
-        # Render each block separately so we can track which block owns each
-        # rendered line (needed to hit-test mouse clicks back to a block).
-        lines: list = []
-        owners: list = []  # parallel to `lines`: block index, or None for spacers
+        spaced: list[RenderableType] = []
         for i, b in enumerate(blocks):
             if i:
-                lines.append([])  # blank spacer line between blocks
-                owners.append(None)
-            for bl in console.render_lines(b, render_opts, pad=False):
-                lines.append(bl)
-                owners.append(i)
+                spaced.append(Text(""))
+            spaced.append(b)
+        group = Group(*spaced) if spaced else Text("")
+
+        height = options.height or console.height
+        lines = console.render_lines(group, options.update(height=None), pad=False)
 
         max_off = max(0, len(lines) - height)
         self.tui._max_scroll = max_off
@@ -190,15 +179,9 @@ class _ScrollBody:
         end = len(lines) - off
         start = max(0, end - height)
         visible = lines[start:end]
-        visible_owners = owners[start:end]
 
         # top-pad so short transcripts stick to the bottom of the region
-        pad = max(0, height - len(visible))
-        # record body-row -> block index for click hit-testing
-        self.tui._body_row_owner = [None] * pad + visible_owners
-        self.tui._body_height = height
-
-        for _ in range(pad):
+        for _ in range(max(0, height - len(visible))):
             yield Segment.line()
         for line in visible:
             yield from line
@@ -249,9 +232,6 @@ class TUI:
 
         self._scroll_offset = 0
         self._max_scroll = 0
-
-        self._body_row_owner: list | None = None  # body row -> block index (clicks)
-        self._body_height = 0
 
         self._live: Live | None = None
         self._scroll = _ScrollBody(self)
@@ -305,22 +285,11 @@ class TUI:
             transient=False,
         )
         self._live.start()
-        self._set_mouse(True)
 
     def stop(self) -> None:
         if self._live is not None:
-            self._set_mouse(False)
             self._live.stop()
             self._live = None
-
-    def _set_mouse(self, on: bool) -> None:
-        if not self._is_tty:
-            return
-        try:
-            self.console.file.write(_MOUSE_ON if on else _MOUSE_OFF)
-            self.console.file.flush()
-        except Exception:
-            pass  # terminal doesn't support mouse mode — ^o still works
 
     def __enter__(self) -> "TUI":
         self.start()
@@ -363,19 +332,6 @@ class TUI:
         buf: list[str] = []
         while True:
             key = readchar.readkey()
-            # Mouse clicks arrive as a VT sequence. On Windows readkey() returns
-            # a bare ESC and leaves the tail buffered; on POSIX it may hand back
-            # the whole sequence at once. Handle both, then keep reading keys.
-            if key == "\x1b":
-                m = self._read_mouse_after_esc()
-                if m is not None:
-                    self._handle_mouse(m)
-                continue
-            if key.startswith("\x1b["):
-                m = self._parse_mouse(key[1:])
-                if m is not None:
-                    self._handle_mouse(m)
-                    continue
             if key in (readchar.key.ENTER, "\r", "\n"):
                 self._scroll_offset = 0  # jump back to the latest on submit
                 return "".join(buf).strip()
@@ -418,65 +374,6 @@ class TUI:
                 self.clear_notice()  # any typing dismisses the exit hint
             self._input_buffer = "".join(buf)
             self._refresh()
-
-    # ── mouse (left-click to expand/collapse a subagent) ──────────────────────
-    def _read_mouse_after_esc(self) -> dict | None:
-        """After a bare ESC, read a buffered VT mouse sequence (Windows path).
-
-        Uses msvcrt.kbhit() so a lone Esc keypress never blocks waiting for a
-        tail that isn't coming. On non-Windows this returns None (that path
-        delivers the whole sequence via readkey() instead)."""
-        import readchar
-
-        try:
-            import msvcrt
-        except ImportError:
-            return None
-        if not msvcrt.kbhit():
-            return None
-        if readchar.readchar() != "[":
-            return None
-        tail = ["["]
-        for _ in range(32):  # safety cap; sequence ends at a letter (M/m)
-            if not msvcrt.kbhit():
-                break
-            c = readchar.readchar()
-            tail.append(c)
-            if c.isalpha():
-                break
-        return self._parse_mouse("".join(tail))
-
-    def _parse_mouse(self, seq: str) -> dict | None:
-        """Parse an SGR mouse report body: '[<button;col;row(M|m)'."""
-        if not seq.startswith("[<") or seq[-1:] not in ("M", "m"):
-            return None
-        parts = seq[2:-1].split(";")
-        if len(parts) != 3:
-            return None
-        try:
-            button, x, y = (int(p) for p in parts)
-        except ValueError:
-            return None
-        return {"button": button, "x": x, "y": y, "press": seq[-1] == "M"}
-
-    def _handle_mouse(self, m: dict) -> None:
-        if not m["press"] or m["button"] != 0:  # left-button press only
-            return
-        owner = self._block_at_screen_row(m["y"])
-        if owner is None:
-            return
-        for call_id, idx in list(self._subagents.items()):
-            if idx == owner:
-                self._toggle_subagent(call_id)
-                return
-
-    def _block_at_screen_row(self, y: int) -> int | None:
-        """Map a 1-based screen row to the block index rendered there."""
-        owners = self._body_row_owner
-        row = y - 1 - _HEADER_ROWS  # 0-based row within the body region
-        if owners is None or not (0 <= row < len(owners)):
-            return None
-        return owners[row]
 
     # ── event handling ──────────────────────────────────────────────────────
     def handle_event(self, event: "AgentEvent") -> None:
@@ -719,7 +616,7 @@ class TUI:
         summary.append(f"{n} step{'' if n == 1 else 's'}", style="dim")
         summary.append("  ")
         summary.append("▾ " if expanded else "▸ ", style="amber2")
-        summary.append("click / ^o", style="amber2")
+        summary.append(f"^o {'collapse' if expanded else 'expand'}", style="amber2")
 
         row = self._tool_row(
             "subagent_", data.get("arg"), summary,
