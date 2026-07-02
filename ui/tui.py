@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -226,6 +227,12 @@ class TUI:
         self._notice: str | None = None  # transient footer hint (e.g. exit prompt)
         self._tick = 0
 
+        # Persistent key reader (runs for the whole session so the user can type
+        # while the agent is working). Posts ('submit'|'interrupt'|'eof', str)
+        # events onto this queue for the main loop to consume.
+        self._input_queue: asyncio.Queue[tuple[str, str]] | None = None
+        self._reader_started = False
+
         self._thinking = False
         self._thinking_since = 0.0
         self._thinking_verb = _THINK_VERBS[0]
@@ -304,18 +311,8 @@ class TUI:
 
     # ── input ─────────────────────────────────────────────────────────────
     async def read_input(self) -> str:
-        if not self._is_tty:
-            # Non-interactive / piped: plain blocking read, no Live.
-            return await asyncio.to_thread(self._fallback_input)
-
-        self._input_active = True
-        self._input_buffer = ""
-        try:
-            return await asyncio.to_thread(self._read_line_blocking)
-        finally:
-            self._input_active = False
-            self._input_buffer = ""
-            self._refresh()
+        # Non-interactive / piped path only: plain blocking read, no Live.
+        return await asyncio.to_thread(self._fallback_input)
 
     def _fallback_input(self) -> str:
         try:
@@ -326,54 +323,94 @@ class TUI:
     def _page(self) -> int:
         return max(1, (self.console.size.height - 8) // 2)
 
-    def _read_line_blocking(self) -> str:
+    def start_input_reader(self) -> None:
+        """Begin reading keystrokes on a daemon thread for the whole session.
+
+        The reader runs continuously — including while the agent is working — so
+        the user can type (and submit) at any time. Completed lines and control
+        keys are handed to the event loop as ('submit'|'interrupt'|'eof', text)
+        items; the caller consumes them with ``next_input``. Live's own
+        auto-refresh repaints the echoed buffer, so the thread never touches the
+        renderer directly.
+        """
+        if self._reader_started or not self._is_tty:
+            return
+        self._reader_started = True
+        self._input_active = True
+        self._input_queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        queue = self._input_queue
+
+        def post(kind: str, payload: str = "") -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+
+        thread = threading.Thread(
+            target=self._reader_loop, args=(post,), name="tui-input", daemon=True
+        )
+        thread.start()
+
+    async def next_input(self) -> tuple[str, str]:
+        """Await the next input event from the reader thread."""
+        assert self._input_queue is not None, "start_input_reader() not called"
+        return await self._input_queue.get()
+
+    def _reader_loop(self, post) -> None:
         import readchar
 
         buf: list[str] = []
+
+        def sync_buffer() -> None:
+            # Only a plain string assignment — safe to read from the render
+            # thread; the visible echo updates on the next auto-refresh.
+            self._input_buffer = "".join(buf)
+
         while True:
-            key = readchar.readkey()
+            try:
+                key = readchar.readkey()
+            except KeyboardInterrupt:
+                # Some platforms surface ^C as an exception even in raw mode.
+                buf.clear()
+                sync_buffer()
+                post("interrupt")
+                continue
             if key in (readchar.key.ENTER, "\r", "\n"):
+                line = "".join(buf).strip()
+                buf.clear()
+                sync_buffer()
                 self._scroll_offset = 0  # jump back to the latest on submit
-                return "".join(buf).strip()
+                post("submit", line)
             elif key in (readchar.key.BACKSPACE, "\x7f", "\x08"):
                 if buf:
                     buf.pop()
+                sync_buffer()
             elif key == readchar.key.PAGE_UP:
-                self._scroll_offset = min(self._scroll_offset + self._page(), self._max_scroll)
-                self._refresh()
-                continue
+                self._scroll_offset = min(
+                    self._scroll_offset + self._page(), self._max_scroll
+                )
             elif key == readchar.key.PAGE_DOWN:
                 self._scroll_offset = max(0, self._scroll_offset - self._page())
-                self._refresh()
-                continue
             elif key == readchar.key.UP:
                 self._scroll_offset = min(self._scroll_offset + 1, self._max_scroll)
-                self._refresh()
-                continue
             elif key == readchar.key.DOWN:
                 self._scroll_offset = max(0, self._scroll_offset - 1)
-                self._refresh()
-                continue
             elif key == readchar.key.CTRL_C:
                 if buf:
                     # First, ^C just cancels the line being typed.
                     buf.clear()
-                    self._input_buffer = ""
-                    self._refresh()
-                    continue
-                # Empty line: signal exit intent to the caller (twice to quit).
-                raise KeyboardInterrupt
+                    sync_buffer()
+                else:
+                    # Empty line: interrupt a running turn, or arm exit.
+                    post("interrupt")
             elif key == readchar.key.CTRL_D:
-                raise EOFError
+                post("eof")
+                return
             elif key in ("\x0f", getattr(readchar.key, "CTRL_O", "\x0f")):
                 # Expand/collapse the most recent subagent's activity.
                 self._toggle_last_subagent()
-                continue
             elif len(key) == 1 and key.isprintable():
                 buf.append(key)
                 self.clear_notice()  # any typing dismisses the exit hint
-            self._input_buffer = "".join(buf)
-            self._refresh()
+                sync_buffer()
 
     # ── event handling ──────────────────────────────────────────────────────
     def handle_event(self, event: "AgentEvent") -> None:
@@ -825,12 +862,15 @@ class TUI:
     def _footer(self) -> RenderableType:
         prompt = Text()
         prompt.append("> ", style="amber bold")
-        if self._input_active:
+        cursor = (self._tick // 8) % 2 == 0
+        if self._input_buffer:
+            # Whatever the user is typing — shown even while the agent works.
             prompt.append(self._input_buffer, style="ink")
-            if (self._tick // 8) % 2 == 0:
+            if cursor:
                 prompt.append("▌", style="amber")
         elif self._busy:
-            prompt.append("working…", style="dim")
+            prompt.append("working… ", style="dim")
+            prompt.append("· type to queue a message", style="faint")
         else:
             prompt.append("type a message, or / for commands", style="faint")
         editor = Panel(
@@ -920,6 +960,20 @@ class TUI:
     def show_subagent(self, name: str) -> None:
         self._add(self._subagent_marker(name))
         self._refresh()
+
+    def show_queued(self, message: str) -> None:
+        """Note a message the user submitted while the agent was still working."""
+        line = Text.assemble(
+            ("⋯ ", "amber2"),
+            ("queued", "amber2"),
+            ("  ", ""),
+            (_shorten(" ".join(message.split()), 80), "dim"),
+        )
+        if self._is_tty:
+            self._add(line)
+            self._refresh()
+        else:
+            self.console.print(line)
 
     def show_compaction(self, note: str) -> None:
         self._add(Text.assemble(("⚙ ", "faint"), (note, "faint")))

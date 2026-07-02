@@ -7,8 +7,12 @@ from agent.agent import Agent
 from agent.events import AgentEventType
 import asyncio
 import click
+import contextlib
 import signal
 import sys
+
+# Sentinel pushed onto the message queue to tell the processor loop to stop.
+_SHUTDOWN = object()
 
 console = get_console()
 
@@ -20,6 +24,7 @@ class CLI:
         self.tui = TUI(console=console)
         self._current_task: asyncio.Task | None = None
         self._prev_sigint = None
+        self._msg_queue: asyncio.Queue = asyncio.Queue()
 
     async def run_single(self, message: str) -> str | None:
         async with Agent(self.config) as agent:
@@ -37,44 +42,116 @@ class CLI:
             self.agent = agent
             self._init_status(agent)
             self.tui.start()
-            installed = self._install_sigint(asyncio.get_running_loop())
-            interrupt_armed = False
             try:
-                while True:
-                    try:
-                        user_input = await self.tui.read_input()
-                    except KeyboardInterrupt:
-                        # First ^C on an empty line arms exit; a second quits.
-                        if interrupt_armed:
-                            break
-                        interrupt_armed = True
-                        self.tui.set_notice("press ctrl+c again to exit")
-                        continue
-                    except EOFError:
-                        break
-                    if interrupt_armed:
-                        interrupt_armed = False
-                        self.tui.clear_notice()
-                    if not user_input:
-                        continue
-                    if user_input in ("/exit", "/quit"):
-                        break
-                    # Run the request as a cancellable task so a single ^C
-                    # (delivered as SIGINT while processing) can stop it.
-                    self._current_task = asyncio.create_task(
-                        self._process_message(user_input)
-                    )
-                    try:
-                        await self._current_task
-                    except asyncio.CancelledError:
-                        self.agent.reconcile_interrupt()
-                        self.tui.handle_interrupt()
-                    finally:
-                        self._current_task = None
+                if self.tui.is_tty:
+                    await self._interactive_tty()
+                else:
+                    await self._interactive_plain()
             finally:
-                self._restore_sigint(installed)
                 self.tui.stop()
                 console.print("[dim]Goodbye![/dim]")
+
+    async def _interactive_tty(self) -> None:
+        """Interactive REPL where input is read continuously.
+
+        A background reader (in the TUI) posts input events while a separate
+        processor drains submitted messages one turn at a time. Because the two
+        run concurrently, the user can keep typing — and queue the next
+        message — while the current turn (or a subagent) is still working.
+        """
+        self.tui.start_input_reader()
+        installed = self._install_sigint(asyncio.get_running_loop())
+        processor = asyncio.create_task(self._processor_loop())
+        interrupt_armed = False
+        try:
+            while True:
+                kind, payload = await self.tui.next_input()
+
+                if kind == "eof":
+                    break
+
+                if kind == "interrupt":
+                    task = self._current_task
+                    if task is not None and not task.done():
+                        # Stop the running turn and drop anything queued behind
+                        # it — the user is aborting, not redirecting.
+                        self._drain_queue()
+                        task.cancel()
+                        interrupt_armed = False
+                        continue
+                    # Nothing running: first ^C arms exit, a second quits.
+                    if interrupt_armed:
+                        break
+                    interrupt_armed = True
+                    self.tui.set_notice("press ctrl+c again to exit")
+                    continue
+
+                # kind == "submit"
+                interrupt_armed = False
+                self.tui.clear_notice()
+                line = payload.strip()
+                if not line:
+                    continue
+                if line in ("/exit", "/quit"):
+                    break
+                if self._current_task is not None and not self._current_task.done():
+                    # Busy: keep the current turn running and line up this one.
+                    self.tui.show_queued(line)
+                self._msg_queue.put_nowait(line)
+        finally:
+            # Stop the running turn (if any), drop anything still queued, and
+            # tell the processor to exit.
+            task = self._current_task
+            if task is not None and not task.done():
+                task.cancel()
+            self._drain_queue()
+            self._msg_queue.put_nowait(_SHUTDOWN)
+            with contextlib.suppress(asyncio.CancelledError):
+                await processor
+            self._restore_sigint(installed)
+
+    async def _processor_loop(self) -> None:
+        """Process queued messages sequentially, one full turn at a time."""
+        while True:
+            message = await self._msg_queue.get()
+            if message is _SHUTDOWN:
+                return
+            task = asyncio.create_task(self._process_message(message))
+            self._current_task = task
+            try:
+                await task
+            except asyncio.CancelledError:
+                # The turn was interrupted (^C); reconcile and stay alive.
+                if self.agent:
+                    self.agent.reconcile_interrupt()
+                self.tui.handle_interrupt()
+            finally:
+                self._current_task = None
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._msg_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _interactive_plain(self) -> None:
+        """Sequential REPL for non-TTY input (pipes/CI) — no concurrent reader."""
+        while True:
+            user_input = await self.tui.read_input()
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit"):
+                break
+            self._current_task = asyncio.create_task(self._process_message(user_input))
+            try:
+                await self._current_task
+            except asyncio.CancelledError:
+                if self.agent:
+                    self.agent.reconcile_interrupt()
+                self.tui.handle_interrupt()
+            finally:
+                self._current_task = None
 
     def _install_sigint(self, loop: asyncio.AbstractEventLoop) -> bool:
         """Route SIGINT (^C during processing) to cancelling the active request.

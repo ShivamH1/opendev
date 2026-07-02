@@ -1,6 +1,7 @@
 from __future__ import annotations
 from subagents.subagents import SubAgent
 from subagents.subagents import get_default_subagent_definitions
+from subagents.loader import load_user_subagent_definitions
 from tools.builtin import get_all_builtin_tools
 from tools.base import ToolInvocation
 from tools.base import ToolResult
@@ -88,7 +89,15 @@ def create_default_registry(config: Config) -> ToolRegistry:
     for tool_class in get_all_builtin_tools():
         registry.register_tool(tool_class(config))
 
-    for subagent_def in get_default_subagent_definitions():
+    # Built-in defaults first, then user/project-defined agents. A user agent
+    # that reuses a default's name overrides it (register_tool overwrites).
+    definitions = list(get_default_subagent_definitions())
+    try:
+        definitions += load_user_subagent_definitions(config.cwd)
+    except Exception:
+        logger.exception("Failed to load user-defined sub-agents; using defaults only")
+
+    for subagent_def in definitions:
         registry.register_tool(SubAgent(config, subagent_def))
 
     return registry
