@@ -121,11 +121,14 @@ To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` str
    - Record the outcome in `session.context_manager` as a `"role": "tool"` message containing the matching `tool_call_id`.
 7. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
 
-### Interactive CLI Loop (`main.py`)
-To allow users to carry out multi-turn conversations with the agent interactively in the terminal, we introduced `run_interactive()`. It:
-- Prompts the user with a dynamic shell line (`>`).
-- Processes user messages sequentially, sending them through the main `Agent` pipeline.
-- Gracefully handles exit requests via `/exit` or terminal EOF (`Ctrl+D`), and formats keyboard interrupts (`Ctrl+C`) cleanly.
+### Interactive CLI Loop ([main.py](file:///d:/Projects/OpenDev/main.py))
+To allow users to carry out multi-turn conversations with the agent interactively in the terminal, the `run_interactive()` loop supports concurrent input reading and sequential command execution:
+- **TTY Concurrency Loop (`_interactive_tty()`)**: Decouples terminal input reading from processing using an asynchronous queue (`_msg_queue`). A background reader processes input events so the user can queue subsequent messages while the agent or a sub-agent is actively running.
+- **Plain Mode Fallback (`_interactive_plain()`)**: A sequential fallback mode for non-TTY pipelines (e.g. CI environments, stdin redirection) that runs synchronously.
+- **Command & Interrupt Handling**:
+  - Exit requests via `/exit` or `/quit` or `Ctrl+D` (EOF) terminate the session cleanly.
+  - A single `Ctrl+C` interrupt cancels the currently running task, drains any queued inputs (`_drain_queue()`), and keeps the interactive session alive.
+  - If no task is active, a single `Ctrl+C` arms the exit notice, and a second `Ctrl+C` exits immediately.
 
 ---
 
@@ -296,6 +299,28 @@ A sub-agent is a specialized assistant configured to accomplish a specific sub-t
   - The sub-agent executes asynchronously by consuming the `Agent.run()` generator event stream.
   - It tracks deadlines, listens to progress/completion events (`AgentEventType.TOOL_CALL_START`, `AgentEventType.TEXT_COMPLETE`, `AgentEventType.AGENT_END`), catches errors, and formats the summary result into a structured text report returned as a `ToolResult`.
 
+### User-defined Sub-agents & Overriding
+In addition to the built-in defaults (`codebase_investigator` and `code_reviewer`), OpenDev supports user-defined custom sub-agents loaded from the workspace directory (via `subagents.loader.load_user_subagent_definitions(config.cwd)`). 
+- Custom sub-agent configurations are placed in the `.opendev/` directory.
+- The registration order loads defaults first, meaning any user/project-defined sub-agent that matches a default's name will automatically override it.
+
+### Step Tracking and Progress Metadata
+To give the caller insight into recursive sub-agent runs, the `SubAgent` tracks its execution history:
+- **Step Accumulation**: The sub-agent listens for `TOOL_RUN_COMPLETE` events, recording the name, arguments, and outcome of every inner tool call.
+- **Summary Helpers**: It uses `_step_arg()` to extract the single most meaningful parameter (e.g., path, command, query) and `_step_summary()` to parse a brief, one-line status summary from the `ToolResult`.
+- **Result Metadata**: The parsed execution log is packed into the `ToolResult`'s `metadata` dictionary:
+  ```json
+  {
+    "subagent_name": "codebase_investigator",
+    "subagent_steps": [
+      { "name": "grep", "arg": "AgentEventType", "summary": "12 matches" },
+      { "name": "read_file", "arg": "subagents/subagents.py", "summary": "154 lines" }
+    ],
+    "subagent_final": "... final text response ...",
+    "subagent_termination": "goal"
+  }
+  ```
+
 ### Sub-agent Isolation and Restrictions
 To ensure safe and predictable delegation, sub-agents are strictly bounded:
 1. **Tool Restriction**: If `allowed_tools` is defined, the tool registry filters and restricts the sub-agent to only those tools, preventing access to potentially destructive/unneeded tools like `shell` or `edit`.
@@ -308,5 +333,7 @@ The Text User Interface (TUI) includes visual and structural support for sub-age
 - **Dynamic Tool Labels**: When a sub-agent runs, the TUI dynamically renders the tool label as `Agent` rather than displaying standard tool names.
 - **Primary Argument Resolution**: The sub-agent's `goal` parameter is prioritized in `_primary_arg()` to extract and display the target task directly in the TUI tool run line.
 - **Color Accent**: Sub-agent related logs and events are styled with `amber` accents for clear visual distinction.
+- **Expandable Step Details**: The TUI reads the `subagent_steps` metadata to render an expandable activity view of the sub-agent's execution history, displaying all inner steps taken by the sub-agent to reach its final response.
+
 
 
