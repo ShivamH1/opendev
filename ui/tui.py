@@ -147,6 +147,17 @@ def _accent(name: str) -> str:
     return _TOOL_ACCENT.get(name, "cyan")
 
 
+def _shorten(s: str, n: int) -> str:
+    s = s.strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# xterm mouse tracking: button-press events with SGR extended coordinates.
+_MOUSE_ON = "\x1b[?1000h\x1b[?1006h"
+_MOUSE_OFF = "\x1b[?1006l\x1b[?1000l"
+_HEADER_ROWS = 2  # header Layout size in _compose (body starts below it)
+
+
 # ── scrolling body ───────────────────────────────────────────────────────────
 class _ScrollBody:
     """Renders a window into the growing transcript. Anchored to the bottom
@@ -158,15 +169,20 @@ class _ScrollBody:
 
     def __rich_console__(self, console: Console, options):
         blocks = self.tui._render_blocks()
-        spaced: list[RenderableType] = []
+        height = options.height or console.height
+        render_opts = options.update(height=None)
+
+        # Render each block separately so we can track which block owns each
+        # rendered line (needed to hit-test mouse clicks back to a block).
+        lines: list = []
+        owners: list = []  # parallel to `lines`: block index, or None for spacers
         for i, b in enumerate(blocks):
             if i:
-                spaced.append(Text(""))
-            spaced.append(b)
-        group = Group(*spaced) if spaced else Text("")
-
-        height = options.height or console.height
-        lines = console.render_lines(group, options.update(height=None), pad=False)
+                lines.append([])  # blank spacer line between blocks
+                owners.append(None)
+            for bl in console.render_lines(b, render_opts, pad=False):
+                lines.append(bl)
+                owners.append(i)
 
         max_off = max(0, len(lines) - height)
         self.tui._max_scroll = max_off
@@ -174,9 +190,15 @@ class _ScrollBody:
         end = len(lines) - off
         start = max(0, end - height)
         visible = lines[start:end]
+        visible_owners = owners[start:end]
 
         # top-pad so short transcripts stick to the bottom of the region
-        for _ in range(max(0, height - len(visible))):
+        pad = max(0, height - len(visible))
+        # record body-row -> block index for click hit-testing
+        self.tui._body_row_owner = [None] * pad + visible_owners
+        self.tui._body_height = height
+
+        for _ in range(pad):
             yield Segment.line()
         for line in visible:
             yield from line
@@ -202,6 +224,13 @@ class TUI:
         self._running: dict[str, int] = {}  # call_id -> block index
         self._running_calls: dict[str, Any] = {}  # call_id -> tool_call (for interrupt)
 
+        # Subagent activity (expandable with ^o).
+        self._subagents: dict[str, int] = {}  # call_id -> block index
+        self._subagent_data: dict[str, dict] = {}  # call_id -> captured activity
+        self._subagent_order: list[str] = []  # call_ids in arrival order
+        self._expanded: set[str] = set()  # call_ids currently expanded
+        self._turn_had_output = False  # to flag an empty turn (no text/tools)
+
         self._model = ""
         self._session_id = ""
         self._cwd = ""
@@ -220,6 +249,9 @@ class TUI:
 
         self._scroll_offset = 0
         self._max_scroll = 0
+
+        self._body_row_owner: list | None = None  # body row -> block index (clicks)
+        self._body_height = 0
 
         self._live: Live | None = None
         self._scroll = _ScrollBody(self)
@@ -273,11 +305,22 @@ class TUI:
             transient=False,
         )
         self._live.start()
+        self._set_mouse(True)
 
     def stop(self) -> None:
         if self._live is not None:
+            self._set_mouse(False)
             self._live.stop()
             self._live = None
+
+    def _set_mouse(self, on: bool) -> None:
+        if not self._is_tty:
+            return
+        try:
+            self.console.file.write(_MOUSE_ON if on else _MOUSE_OFF)
+            self.console.file.flush()
+        except Exception:
+            pass  # terminal doesn't support mouse mode — ^o still works
 
     def __enter__(self) -> "TUI":
         self.start()
@@ -320,6 +363,19 @@ class TUI:
         buf: list[str] = []
         while True:
             key = readchar.readkey()
+            # Mouse clicks arrive as a VT sequence. On Windows readkey() returns
+            # a bare ESC and leaves the tail buffered; on POSIX it may hand back
+            # the whole sequence at once. Handle both, then keep reading keys.
+            if key == "\x1b":
+                m = self._read_mouse_after_esc()
+                if m is not None:
+                    self._handle_mouse(m)
+                continue
+            if key.startswith("\x1b["):
+                m = self._parse_mouse(key[1:])
+                if m is not None:
+                    self._handle_mouse(m)
+                    continue
             if key in (readchar.key.ENTER, "\r", "\n"):
                 self._scroll_offset = 0  # jump back to the latest on submit
                 return "".join(buf).strip()
@@ -353,11 +409,74 @@ class TUI:
                 raise KeyboardInterrupt
             elif key == readchar.key.CTRL_D:
                 raise EOFError
+            elif key in ("\x0f", getattr(readchar.key, "CTRL_O", "\x0f")):
+                # Expand/collapse the most recent subagent's activity.
+                self._toggle_last_subagent()
+                continue
             elif len(key) == 1 and key.isprintable():
                 buf.append(key)
                 self.clear_notice()  # any typing dismisses the exit hint
             self._input_buffer = "".join(buf)
             self._refresh()
+
+    # ── mouse (left-click to expand/collapse a subagent) ──────────────────────
+    def _read_mouse_after_esc(self) -> dict | None:
+        """After a bare ESC, read a buffered VT mouse sequence (Windows path).
+
+        Uses msvcrt.kbhit() so a lone Esc keypress never blocks waiting for a
+        tail that isn't coming. On non-Windows this returns None (that path
+        delivers the whole sequence via readkey() instead)."""
+        import readchar
+
+        try:
+            import msvcrt
+        except ImportError:
+            return None
+        if not msvcrt.kbhit():
+            return None
+        if readchar.readchar() != "[":
+            return None
+        tail = ["["]
+        for _ in range(32):  # safety cap; sequence ends at a letter (M/m)
+            if not msvcrt.kbhit():
+                break
+            c = readchar.readchar()
+            tail.append(c)
+            if c.isalpha():
+                break
+        return self._parse_mouse("".join(tail))
+
+    def _parse_mouse(self, seq: str) -> dict | None:
+        """Parse an SGR mouse report body: '[<button;col;row(M|m)'."""
+        if not seq.startswith("[<") or seq[-1:] not in ("M", "m"):
+            return None
+        parts = seq[2:-1].split(";")
+        if len(parts) != 3:
+            return None
+        try:
+            button, x, y = (int(p) for p in parts)
+        except ValueError:
+            return None
+        return {"button": button, "x": x, "y": y, "press": seq[-1] == "M"}
+
+    def _handle_mouse(self, m: dict) -> None:
+        if not m["press"] or m["button"] != 0:  # left-button press only
+            return
+        owner = self._block_at_screen_row(m["y"])
+        if owner is None:
+            return
+        for call_id, idx in list(self._subagents.items()):
+            if idx == owner:
+                self._toggle_subagent(call_id)
+                return
+
+    def _block_at_screen_row(self, y: int) -> int | None:
+        """Map a 1-based screen row to the block index rendered there."""
+        owners = self._body_row_owner
+        row = y - 1 - _HEADER_ROWS  # 0-based row within the body region
+        if owners is None or not (0 <= row < len(owners)):
+            return None
+        return owners[row]
 
     # ── event handling ──────────────────────────────────────────────────────
     def handle_event(self, event: "AgentEvent") -> None:
@@ -373,16 +492,20 @@ class TUI:
         if t == E.AGENT_START:
             self._busy = True
             self._assistant = None
+            self._turn_had_output = False
             self._scroll_offset = 0  # follow the new turn
             self._add(self._user_block(d.get("message", "")))
             self._start_thinking()  # waiting on the first model response
         elif t == E.TEXT_DELTA:
             self._stop_thinking()  # tokens are streaming — that's the activity now
+            if d.get("content"):
+                self._turn_had_output = True
             self._append_assistant(d.get("content", ""))
         elif t == E.TEXT_COMPLETE:
             self._assistant = None  # close current paragraph
         elif t == E.TOOL_RUN_START:
             self._stop_thinking()  # the RUNNING card is the activity now
+            self._turn_had_output = True
             self._start_tool(d.get("tool_call"))
         elif t == E.TOOL_RUN_COMPLETE:
             self._finish_tool(d.get("tool_call"), d.get("result"))
@@ -390,10 +513,13 @@ class TUI:
         elif t == E.AGENT_ERROR:
             self._stop_thinking()
             self._assistant = None
+            self._turn_had_output = True
             self._add(self._error_block(d.get("error", "Unknown error"), d.get("details")))
         elif t == E.AGENT_END:
             self._busy = False
             self._stop_thinking()
+            if not self._turn_had_output:
+                self._add(Text("· (no response)", style="faint"))
             self._update_ctx(d.get("usage"))
         self._refresh()
 
@@ -541,6 +667,11 @@ class TUI:
         name = tool_call.name
         ok = bool(result.success)
         arg = self._primary_arg(getattr(tool_call, "arguments", None))
+
+        if name.startswith("subagent_"):
+            self._finish_subagent(tool_call.call_id, arg, result)
+            return
+
         diff = getattr(result, "diff", None)
         summary = self._result_summary(name, result, diff)
         row = self._tool_row(name, arg, summary, bar_style="green" if ok else "red")
@@ -556,6 +687,92 @@ class TUI:
             self._add(self._diff_block(diff))
         elif name == "todos" and ok:
             self._add(self._todos_block(result.output))
+
+    # ── subagent activity (expandable) ────────────────────────────────────
+    def _finish_subagent(self, call_id: str, arg, result) -> None:
+        meta = getattr(result, "metadata", {}) or {}
+        self._subagent_data[call_id] = {
+            "arg": arg,
+            "ok": bool(result.success),
+            "steps": meta.get("subagent_steps") or [],
+            "final": meta.get("subagent_final") or "",
+        }
+        if call_id not in self._subagent_order:
+            self._subagent_order.append(call_id)
+
+        block = self._subagent_block(call_id)
+        idx = self._running.pop(call_id, None)
+        self._running_calls.pop(call_id, None)
+        if idx is not None and 0 <= idx < len(self._blocks):
+            self._blocks[idx] = block
+        else:
+            idx = self._add(block)
+        self._subagents[call_id] = idx
+
+    def _subagent_block(self, call_id: str) -> RenderableType:
+        data = self._subagent_data.get(call_id, {})
+        steps = data.get("steps", [])
+        n = len(steps)
+        expanded = call_id in self._expanded
+
+        summary = Text()
+        summary.append(f"{n} step{'' if n == 1 else 's'}", style="dim")
+        summary.append("  ")
+        summary.append("▾ " if expanded else "▸ ", style="amber2")
+        summary.append("click / ^o", style="amber2")
+
+        row = self._tool_row(
+            "subagent_", data.get("arg"), summary,
+            bar_style="green" if data.get("ok", True) else "red",
+        )
+        if not expanded:
+            return row
+        return Group(row, self._subagent_nested(call_id))
+
+    def _subagent_nested(self, call_id: str) -> RenderableType:
+        data = self._subagent_data.get(call_id, {})
+        steps = data.get("steps", [])
+        text = Text()
+        if not steps:
+            text.append("│ ", style="border2")
+            text.append("(no tool activity)\n", style="dim")
+        for s in steps:
+            nm = s.get("name", "") or ""
+            label = _TOOL_LABEL.get(nm, nm[:6].title() if nm else "?")
+            text.append("│ ", style="border2")
+            text.append(f"{label:<6} ", style="dim")
+            arg = s.get("arg", "")
+            if arg:
+                text.append(_shorten(arg, 40), style="faint")
+                text.append("  ")
+            summ = s.get("summary", "")
+            if summ:
+                text.append(summ, style="dim")
+            text.append("\n")
+        final = data.get("final", "")
+        if final:
+            text.append("│ ", style="border2")
+            text.append("→ ", style="faint")
+            text.append(_shorten(" ".join(final.split()), 100) + "\n", style="dim")
+        return Padding(text, (0, 0, 0, 4))
+
+    def _toggle_subagent(self, call_id: str) -> None:
+        """Expand/collapse a specific subagent's activity block."""
+        if call_id not in self._subagents:
+            return
+        if call_id in self._expanded:
+            self._expanded.discard(call_id)
+        else:
+            self._expanded.add(call_id)
+        idx = self._subagents.get(call_id)
+        if idx is not None and 0 <= idx < len(self._blocks):
+            self._blocks[idx] = self._subagent_block(call_id)
+        self._refresh()
+
+    def _toggle_last_subagent(self) -> None:
+        """Expand/collapse the most recent subagent's activity block (^o)."""
+        if self._subagent_order:
+            self._toggle_subagent(self._subagent_order[-1])
 
     # ── content formatting ────────────────────────────────────────────────
     def _primary_arg(self, arguments) -> Text | None:

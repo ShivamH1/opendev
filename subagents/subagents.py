@@ -9,6 +9,38 @@ from dataclasses import dataclass
 from tools.base import Tool
 
 
+def _step_arg(arguments: Any) -> str:
+    """The single most meaningful argument to show for an inner tool step."""
+    if not isinstance(arguments, dict) or not arguments:
+        return ""
+    for key in (
+        "path", "file_path", "command", "query",
+        "pattern", "url", "goal", "name", "key", "action",
+    ):
+        if arguments.get(key):
+            return " ".join(str(arguments[key]).split())
+    return " ".join(str(next(iter(arguments.values()))).split())
+
+
+def _step_summary(result: ToolResult | None) -> str:
+    """A short one-line outcome for an inner tool step."""
+    if result is None:
+        return ""
+    if not result.success:
+        msg = (str(result.error or "failed").splitlines() or ["failed"])[0]
+        return msg[:48]
+    meta = getattr(result, "metadata", {}) or {}
+    for key in ("lines", "entries", "matches", "results", "count", "replaced_count"):
+        if key in meta:
+            return f"{meta[key]} {key}"
+    if result.exit_code is not None:
+        return f"exit {result.exit_code}"
+    first = (result.output or "").strip().splitlines()
+    if first:
+        return first[0][:48]
+    return "done"
+
+
 class SubagentParams(BaseModel):
     goal: str = Field(
         ..., description="The specific task or goal for the subagent to accomplish"
@@ -74,7 +106,7 @@ class SubAgent(Tool):
         - Be concise and direct in your output
         """
 
-        tool_calls = []
+        steps: list[dict[str, str]] = []
         final_response = None
         error = None
         terminate_response = "goal"
@@ -91,8 +123,17 @@ class SubAgent(Tool):
                         final_response = "Sub-agent timed out"
                         break
 
-                    if event.type == AgentEventType.TOOL_CALL_START:
-                        tool_calls.append(event.data.get("name"))
+                    if event.type == AgentEventType.TOOL_RUN_COMPLETE:
+                        tc = event.data.get("tool_call")
+                        res = event.data.get("result")
+                        if tc is not None:
+                            steps.append(
+                                {
+                                    "name": tc.name,
+                                    "arg": _step_arg(getattr(tc, "arguments", None)),
+                                    "summary": _step_summary(res),
+                                }
+                            )
                     elif event.type == AgentEventType.TEXT_COMPLETE:
                         final_response = event.data.get("text_complete")
                     elif event.type == AgentEventType.AGENT_END:
@@ -108,18 +149,27 @@ class SubAgent(Tool):
             error = str(e)
             final_response = f"Sub-agent failed: {e}"
 
-        result = f"""Sub-agent '{self.definition.name}' completed. 
+        tool_names = [s["name"] for s in steps]
+        result = f"""Sub-agent '{self.definition.name}' completed.
         Termination: {terminate_response}
-        Tools called: {', '.join(tool_calls) if tool_calls else 'None'}
+        Tools called: {', '.join(tool_names) if tool_names else 'None'}
 
         Result:
         {final_response or 'No response'}
         """
 
-        if error:
-            return ToolResult.error_result(result)
+        # The parent TUI reads these to render the expandable activity view.
+        metadata = {
+            "subagent_name": self.definition.name,
+            "subagent_steps": steps,
+            "subagent_final": final_response or "",
+            "subagent_termination": terminate_response,
+        }
 
-        return ToolResult.success_result(result)
+        if error:
+            return ToolResult.error_result(result, metadata=metadata)
+
+        return ToolResult.success_result(result, metadata=metadata)
 
 
 CODEBASE_INVESTIGATOR = SubAgentDefinition(
