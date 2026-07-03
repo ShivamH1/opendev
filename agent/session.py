@@ -1,3 +1,4 @@
+from tools.mcp.mcp_manager import MCPManager
 from tools.discovery import ToolDiscoveryManager
 from datetime import datetime
 import uuid
@@ -12,25 +13,37 @@ from client.response import TokenUsage
 class Session:
     def __init__(self, config: Config):
         self.config = config
+
         self.client = LLMClient(config)
+
         self.tool_registry = create_default_registry(config)
+
         self.discovery_manager = ToolDiscoveryManager(
             config=config,
             registry=self.tool_registry,
         )
-        self.discovery_manager.discovery_all()
 
-        self.context_manager = ContextManager(
-            config=config,
-            user_memory=load_user_memory_text(),
-            tools=self.tool_registry.get_tools(),
-        )
+        self.context_manager: ContextManager | None = None
+
+        self.mcp_manager = MCPManager(self.config)
+
         self._total_usage: TokenUsage | None = None
         self.session_id: str = str(uuid.uuid4())
         self.created_at: datetime = datetime.now()
         self.updated_at: datetime = datetime.now()
 
         self._turn_count: int = 0
+
+    async def initialize(self) -> None:
+        await self.mcp_manager.initialize()
+        self.mcp_manager.register_tools(self.tool_registry)
+
+        self.discovery_manager.discover_all()
+        self.context_manager = ContextManager(
+            config=self.config,
+            user_memory=self._load_memory(),
+            tools=self.tool_registry.get_tools(),
+        )
 
     def increment_count(self) -> int:
         self._turn_count += 1

@@ -140,6 +140,7 @@ class Agent:
         self._pending_tool_calls = []
 
     async def __aenter__(self) -> Agent:
+        await self.session.initialize()
         return self
 
     async def __aexit__(
