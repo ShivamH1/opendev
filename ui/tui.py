@@ -451,6 +451,10 @@ class TUI:
         elif t == E.TOOL_RUN_COMPLETE:
             self._finish_tool(d.get("tool_call"), d.get("result"))
             self._start_thinking()  # model is called again to decide the next step
+        elif t == E.COMPACTED:
+            self.show_compaction(d.get("note", "context compacted"))
+        elif t == E.LOOP_DETECTED:
+            self.show_loop(f"loop detected — {d.get('reason', '')}")
         elif t == E.AGENT_ERROR:
             self._stop_thinking()
             self._assistant = None
@@ -491,6 +495,10 @@ class TUI:
                     c.print(f"[success]✔ {tc.name}[/success]")
                 else:
                     c.print(f"[error]× {tc.name}: {res.error}[/error]")
+        elif t == E.COMPACTED:
+            c.print(f"[dim]⚙ {d.get('note','context compacted')}[/dim]")
+        elif t == E.LOOP_DETECTED:
+            c.print(f"[amber2]⚠ loop detected — {d.get('reason','')}[/amber2]")
         elif t == E.AGENT_ERROR:
             c.print(f"[error]Error: {d.get('error','')}[/error]")
 
