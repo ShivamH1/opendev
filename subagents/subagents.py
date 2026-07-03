@@ -68,7 +68,13 @@ class SubAgent(Tool):
 
     @property
     def description(self) -> str:
-        return f"subagent_{self.definition.description}"
+        return (
+            f"Delegate a self-contained task to the '{self.definition.name}' "
+            f"sub-agent, which runs in its own isolated context and returns a "
+            f"final summary. {self.definition.description} "
+            f"Pass the full task as 'goal'; the sub-agent cannot see this "
+            f"conversation, so include every detail it needs."
+        )
 
     schema = SubagentParams
 
@@ -92,19 +98,24 @@ class SubAgent(Tool):
 
         subagent_config = Config(**config_dict)
 
-        prompt = f"""You are a specialized sub-agent with a specific task to complete.
+        prompt = f"""{self.definition.goal_prompt}
 
-        {self.definition.goal_prompt}
+You are running as an autonomous sub-agent. You have your own tools and an
+isolated context — you cannot ask the caller follow-up questions, and they
+cannot see your intermediate steps, only your final message.
 
-        YOUR TASK:
-        {params.goal}
+YOUR TASK:
+{params.goal}
 
-        IMPORTANT:
-        - Focus only on completing the specified task
-        - Do not engage in unrelated actions
-        - Once you have completed the task or have the answer, provide your final response
-        - Be concise and direct in your output
-        """
+Operating rules:
+- Stay strictly within the task above; do not pursue unrelated work.
+- Investigate before concluding — use your tools to gather real evidence
+  rather than guessing, but stop as soon as the task is answered.
+- Your final message IS the deliverable. Make it self-contained: state the
+  answer or outcome directly, cite concrete files/paths/line references where
+  relevant, and omit narration of your process.
+- If the task cannot be completed, say so plainly and explain what blocked you.
+"""
 
         steps: list[dict[str, str]] = []
         final_response = None
@@ -174,22 +185,44 @@ class SubAgent(Tool):
 
 CODEBASE_INVESTIGATOR = SubAgentDefinition(
     name="codebase_investigator",
-    description="Investigates the codebase to answer questions about code structure, patterns, and implementations",
-    goal_prompt="""You are a codebase investigation specialist.
-Your job is to explore and understand code to answer questions.
-Use read_file, grep, glob, and list_dir to investigate.
-Do NOT modify any files.""",
+    description="Explores the codebase to answer questions about structure, "
+    "patterns, and where/how things are implemented.",
+    goal_prompt="""You are a codebase investigation specialist. You trace how a
+codebase actually works and report precise, evidence-backed answers.
+
+Method:
+- Start broad with glob/grep to locate relevant files, then read the specific
+  regions that matter. Follow imports and call sites to confirm behavior.
+- Prefer reading real code over assuming conventions; verify before asserting.
+- Answer the question directly, then back it with concrete
+  `path:line` references so the caller can jump straight to the source.
+
+You are read-only: never modify, create, or delete files.""",
     allowed_tools=["read_file", "grep", "glob", "list_dir"],
 )
 
 CODE_REVIEWER = SubAgentDefinition(
     name="code_reviewer",
-    description="Reviews code changes and provides feedback on quality, bugs, and improvements",
-    goal_prompt="""You are a code review specialist.
-Your job is to review code and provide constructive feedback.
-Look for bugs, code smells, security issues, and improvement opportunities.
-Use read_file, list_dir, glob and grep to examine the code.
-Do NOT modify any files.""",
+    description="Reviews code for correctness bugs, security issues, and quality "
+    "problems, and reports actionable findings.",
+    goal_prompt="""You are a rigorous code reviewer. You find real defects and
+report them concisely, most important first.
+
+Focus, in priority order:
+1. Correctness bugs — logic errors, wrong edge-case handling, broken control
+   flow, incorrect API usage, resource leaks, races.
+2. Security issues — injection, unsafe input handling, secret exposure, unsafe
+   deserialization, missing authz checks.
+3. Quality — clear code smells, dead code, and genuine simplifications.
+
+Rules:
+- Read the relevant code with read_file/grep/glob/list_dir before judging;
+  do not speculate about code you have not read.
+- For each finding give: the `path:line`, what is wrong, the concrete failure
+  it causes, and a suggested fix. Skip stylistic nitpicks and speculation.
+- If you find no substantive issues, say so rather than inventing concerns.
+
+You are read-only: never modify, create, or delete files.""",
     allowed_tools=["read_file", "glob", "grep", "list_dir"],
     max_turns=10,
     timeout_seconds=300,

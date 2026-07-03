@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from utils.text import count_tokens
 from client.response import ToolCall
 from config.config import Config
+from tools.base import Tool
 
 
 @dataclass
@@ -37,9 +38,16 @@ class MessageItem:
 
 
 class ContextManager:
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self,
+        config: Config,
+        user_memory: str | None = None,
+        tools: list[Tool] | None = None,
+    ) -> None:
         self._config = config
-        self._system_prompt = get_system_prompt(config)
+        self._system_prompt = get_system_prompt(
+            config, user_memory=user_memory, tools=tools
+        )
         self._model = config.model_name
         self._messages: list[MessageItem] = []
 

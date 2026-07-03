@@ -17,6 +17,8 @@ graph TD
     Session <--> |Schemas & Execute| Registry[registry.py ToolRegistry]
     Session --> |chat_completion| Client[llm_client.py LLMClient]
     Client <--> |Unified StreamEvents| Session
+    Session --> |discovery_all| Discovery[discovery.py ToolDiscoveryManager]
+    Discovery --> |Registers Discovered Tools| Registry
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
     Registry --> |Execute| SubAgent[subagents/subagents.py SubAgent]
     SubAgent --> |Spawns & Runs| Agent
@@ -30,7 +32,7 @@ graph TD
 - **Session Layer (`agent/session.py`)**: Encapsulates the runtime state of a single conversation session. It contains references to the client connection pool, conversation history context manager, and tool registry. It also tracks the unique session ID, start/update timestamps, and the aggregate token usage.
 - **LLM Client Layer (`client/llm_client.py`, `client/response.py`)**: Manages the API connection pool, enforces unified streaming contracts, parses incoming raw delta tokens, statefully accumulates streaming tool arguments, and handles request retries.
 - **Context Layer (`context/manager.py`)**: Stateful store for conversation history, system prompts, and token counts.
-- **Prompt Layer (`prompts/system.py`)**: Dynamically constructs the system prompt supplied to the LLM. It maps active tool definitions to generate a **Tool Usage Guidelines** section and appends persistent preferences retrieved from **User Memory** to guide the model's behavior.
+- **Prompt Layer ([system.py](file:///d:/Projects/OpenDev/prompts/system.py))**: Dynamically constructs the system prompt supplied to the LLM. It maps the dynamic list of active tools (including custom discovered tools and sub-agents) to generate an **Available Tools** manifest, and appends persistent preferences retrieved from **User Memory** (`load_user_memory_text()`) to personalize model behavior.
 - **Tool Registry Layer ([registry.py](file:///d:/Projects/OpenDev/tools/registry.py), `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
 - **Subagents Layer ([subagents.py](file:///d:/Projects/OpenDev/subagents/subagents.py))**: Implements specialized assistant agents running recursively under isolated environments, enabling task delegation with restricted tool subsets and strict limits (e.g., codebase investigation and code review).
 - **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
@@ -121,11 +123,14 @@ To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` str
    - Record the outcome in `session.context_manager` as a `"role": "tool"` message containing the matching `tool_call_id`.
 7. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
 
-### Interactive CLI Loop (`main.py`)
-To allow users to carry out multi-turn conversations with the agent interactively in the terminal, we introduced `run_interactive()`. It:
-- Prompts the user with a dynamic shell line (`>`).
-- Processes user messages sequentially, sending them through the main `Agent` pipeline.
-- Gracefully handles exit requests via `/exit` or terminal EOF (`Ctrl+D`), and formats keyboard interrupts (`Ctrl+C`) cleanly.
+### Interactive CLI Loop ([main.py](file:///d:/Projects/OpenDev/main.py))
+To allow users to carry out multi-turn conversations with the agent interactively in the terminal, the `run_interactive()` loop supports concurrent input reading and sequential command execution:
+- **TTY Concurrency Loop (`_interactive_tty()`)**: Decouples terminal input reading from processing using an asynchronous queue (`_msg_queue`). A background reader processes input events so the user can queue subsequent messages while the agent or a sub-agent is actively running.
+- **Plain Mode Fallback (`_interactive_plain()`)**: A sequential fallback mode for non-TTY pipelines (e.g. CI environments, stdin redirection) that runs synchronously.
+- **Command & Interrupt Handling**:
+  - Exit requests via `/exit` or `/quit` or `Ctrl+D` (EOF) terminate the session cleanly.
+  - A single `Ctrl+C` interrupt cancels the currently running task, drains any queued inputs (`_drain_queue()`), and keeps the interactive session alive.
+  - If no task is active, a single `Ctrl+C` arms the exit notice, and a second `Ctrl+C` exits immediately.
 
 ---
 
@@ -231,10 +236,11 @@ Settings are loaded and resolved in order of precedence:
 3. **Environment Variables**: Managed using `dotenv`. Credentials like `API_KEY` and `BASE_URL` are kept in `.env` and read dynamically.
 4. **Command Line Options**: Flags like `--cwd` or `-c` override the target directory.
 
-### Persistent Application Data Directory
+### Persistent Application Data Directory & User Memory
 OpenDev uses a standard platform-specific data directory for storing persistent runtime artifacts:
 - **Location**: Resolved via `platformdirs.user_data_dir("opendev")` (e.g. `%LOCALAPPDATA%\opendev` on Windows).
-- **Usage**: Used to store files like the persistent `user_memory.json` compiled by the `memory` tool.
+- **Storage**: Stores user preferences and facts in `user_memory.json` (managed via the `memory` tool).
+- **System Prompt Injection**: On session startup, the persistent memory is loaded via `load_user_memory_text()` and formatted as list elements. If memory items exist, they are automatically injected into the LLM's system prompt under a `# Remembered Context` section, ensuring personalized agent behavior across sessions.
 
 ### Automatic Rules Discovery (`AGENTS.md`)
 If no developer instructions are explicitly defined in the TOML configuration files, OpenDev automatically looks for a project-scoped `AGENTS.md` file in the current working directory. The file contents are loaded and appended to the LLM system prompt.
@@ -296,6 +302,57 @@ A sub-agent is a specialized assistant configured to accomplish a specific sub-t
   - The sub-agent executes asynchronously by consuming the `Agent.run()` generator event stream.
   - It tracks deadlines, listens to progress/completion events (`AgentEventType.TOOL_CALL_START`, `AgentEventType.TEXT_COMPLETE`, `AgentEventType.AGENT_END`), catches errors, and formats the summary result into a structured text report returned as a `ToolResult`.
 
+### User-defined Sub-agents & Overriding
+In addition to the built-in defaults (`codebase_investigator` and `code_reviewer`), OpenDev supports user-defined custom sub-agents loaded from disk (via [loader.py](file:///d:/Projects/OpenDev/subagents/loader.py)).
+
+#### File Locations
+Sub-agents are loaded from two directories (lowest precedence first):
+1. **Global**: `<user_config_dir>/agents/*.md` (shared across all projects, e.g. `%APPDATA%/opendev/agents/` on Windows).
+2. **Project-Local**: `<cwd>/.opendev/agents/*.md` (project-scoped, overrides global configurations).
+
+Later definitions with the same `name` replace earlier ones, meaning a project-local agent will override a global one or a built-in default if it shares the same name.
+
+#### File Format & Frontmatter Configuration
+Custom sub-agents are declared as Markdown (`.md`) files with a small YAML-style frontmatter block at the top:
+```markdown
+---
+name: security_auditor
+description: Audits code for security vulnerabilities and unsafe patterns
+tools: read_file, grep, glob, list_dir
+max_turns: 15
+timeout_seconds: 400
+---
+You are a meticulous application-security reviewer. Investigate the code for
+injection, authz, secret-handling, and unsafe-deserialization issues, and
+report each finding with a concrete `path:line` and a suggested fix.
+```
+
+- **Frontmatter Fields**:
+  - `name` (required): Unique identifier (prefixed with `subagent_` during registration).
+  - `description` (optional): Short explanation of what the sub-agent does.
+  - `tools` or `allowed_tools` (optional): Comma-separated list of permitted tools. If omitted or set to `all` / `*`, the sub-agent has access to all tools.
+  - `max_turns` (optional): Maximum number of iterations before self-termination (defaults to 20).
+  - `timeout_seconds` (optional): Execution time limit in seconds (defaults to 600).
+- **Body Prompt**: Everything after the closing `---` fence becomes the sub-agent's `goal_prompt` (system prompt). If the frontmatter fence is omitted, the entire file content is treated as the prompt.
+
+
+### Step Tracking and Progress Metadata
+To give the caller insight into recursive sub-agent runs, the `SubAgent` tracks its execution history:
+- **Step Accumulation**: The sub-agent listens for `TOOL_RUN_COMPLETE` events, recording the name, arguments, and outcome of every inner tool call.
+- **Summary Helpers**: It uses `_step_arg()` to extract the single most meaningful parameter (e.g., path, command, query) and `_step_summary()` to parse a brief, one-line status summary from the `ToolResult`.
+- **Result Metadata**: The parsed execution log is packed into the `ToolResult`'s `metadata` dictionary:
+  ```json
+  {
+    "subagent_name": "codebase_investigator",
+    "subagent_steps": [
+      { "name": "grep", "arg": "AgentEventType", "summary": "12 matches" },
+      { "name": "read_file", "arg": "subagents/subagents.py", "summary": "154 lines" }
+    ],
+    "subagent_final": "... final text response ...",
+    "subagent_termination": "goal"
+  }
+  ```
+
 ### Sub-agent Isolation and Restrictions
 To ensure safe and predictable delegation, sub-agents are strictly bounded:
 1. **Tool Restriction**: If `allowed_tools` is defined, the tool registry filters and restricts the sub-agent to only those tools, preventing access to potentially destructive/unneeded tools like `shell` or `edit`.
@@ -308,5 +365,23 @@ The Text User Interface (TUI) includes visual and structural support for sub-age
 - **Dynamic Tool Labels**: When a sub-agent runs, the TUI dynamically renders the tool label as `Agent` rather than displaying standard tool names.
 - **Primary Argument Resolution**: The sub-agent's `goal` parameter is prioritized in `_primary_arg()` to extract and display the target task directly in the TUI tool run line.
 - **Color Accent**: Sub-agent related logs and events are styled with `amber` accents for clear visual distinction.
+- **Expandable Step Details**: The TUI reads the `subagent_steps` metadata to render an expandable activity view of the sub-agent's execution history, displaying all inner steps taken by the sub-agent to reach its final response.
 
+---
 
+## 11. Custom Tool Discovery
+
+OpenDev supports automatic discovery and loading of custom Python tools dynamically from project and global directories, allowing developers to extend the agent's capabilities without modifying the core codebase.
+
+### Core Implementation ([discovery.py](file:///d:/Projects/OpenDev/tools/discovery.py))
+- **`ToolDiscoveryManager`**: Instantiated during session startup (`Session.__init__`), it discovers and loads Python files containing subclasses of `Tool`.
+- **Search Directories**: The discovery manager scans two locations:
+  1. **Project-Local**: `<cwd>/.opendev/tools/*.py`
+  2. **Global**: `<user_config_dir>/tools/*.py` (e.g. `%APPDATA%/opendev/tools/` on Windows).
+- **Dynamic Importing**: 
+  - Each Python tool file is loaded dynamically using standard `importlib.util` modules.
+  - To prevent name clashes in `sys.modules` when two different directories contain a file with the same name (e.g. a global tool and project-local tool both named `foo.py`), modules are registered under a unique namespace hash: `discovered_tool_<filename>_<hash>`. The hash is a truncated MD5 checksum of the file's absolute path.
+- **Registration**: 
+  - Once imported, the discovery manager inspects the module elements using `inspect.isclass()`.
+  - Any subclass of `Tool` (excluding the base `Tool` itself) is instantiated with the active configuration and registered into the `ToolRegistry`.
+- **Fault Tolerance**: Tool discovery handles errors gracefully. If a custom tool file is corrupted or raises an exception during import, a warning is logged with detailed tracebacks (`logger.warning(..., exc_info=True)`), and the manager continues loading the remaining tools.
