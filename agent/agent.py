@@ -5,13 +5,19 @@ from tools.base import ToolResult
 from agent.events import AgentEvent, AgentEventType
 from config.config import Config
 from prompts.system import create_loop_breaker_prompt
+from safety.approval import ConfirmationCallback
 from typing import AsyncGenerator, Any
 
 
 class Agent:
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        confirmation_callback: ConfirmationCallback | None = None,
+    ):
         self.config = config
         self.session: Session | None = Session(config)
+        self.session.approval_manager.confirmation_callback = confirmation_callback
         self._pending_tool_calls: list[ToolCall] = []
 
     async def run(self, message: str):
@@ -127,7 +133,10 @@ class Agent:
 
                 try:
                     result = await self.session.tool_registry.invoke(
-                        tc.name, tc.arguments or {}, cwd=cwd
+                        tc.name,
+                        tc.arguments or {},
+                        cwd=cwd,
+                        approval_manager=self.session.approval_manager,
                     )
                     content = (
                         result.output

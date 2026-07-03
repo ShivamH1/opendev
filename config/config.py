@@ -1,9 +1,19 @@
 from __future__ import annotations
+from enum import Enum
 from typing import Any
 from pathlib import Path
 from pydantic import BaseModel, Field
 from pydantic import model_validator
 import os
+
+
+class ApprovalPolicy(str, Enum):
+    ON_REQUEST = "on-request"
+    ON_FAILURE = "on-failure"
+    AUTO = "auto"
+    AUTO_EDIT = "auto-edit"
+    NEVER = "never"
+    YOLO = "yolo"
 
 
 class ModelConfig(BaseModel):
@@ -62,6 +72,7 @@ class Config(BaseModel):
         default_factory=ShellEnvironmentPolicy
     )
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    approval_policy: ApprovalPolicy = Field(default=ApprovalPolicy.ON_REQUEST)
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
     allowed_tools: list[str] | None = Field(

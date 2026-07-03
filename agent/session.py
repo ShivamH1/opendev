@@ -7,6 +7,7 @@ from client.llm_client import LLMClient
 from context.manager import ContextManager
 from context.compaction import ChatCompactor
 from context.loop_detector import LoopDetector
+from safety.approval import ApprovalManager
 from tools.registry import create_default_registry
 from tools.builtin.memory import load_user_memory_text
 from client.response import TokenUsage
@@ -31,6 +32,7 @@ class Session:
 
         self.chat_compactor = ChatCompactor(self.client)
         self.loop_detector = LoopDetector()
+        self.approval_manager = ApprovalManager(config.approval_policy, config.cwd)
 
         self._total_usage: TokenUsage | None = None
         self.session_id: str = str(uuid.uuid4())

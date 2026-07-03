@@ -12,6 +12,7 @@ from tools.base import Tool
 
 if TYPE_CHECKING:
     from config.config import Config
+    from safety.approval import ApprovalManager, ApprovalContext
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,13 @@ class ToolRegistry:
     def get_schemas(self) -> list[dict[str, Any]]:
         return [tool.to_openai_schema() for tool in self.get_tools()]
 
-    async def invoke(self, name: str, params: dict[str, Any], cwd: Path | None):
+    async def invoke(
+        self,
+        name: str,
+        params: dict[str, Any],
+        cwd: Path | None,
+        approval_manager: "ApprovalManager | None" = None,
+    ):
         tool = self.get(name)
 
         if tool is None:
@@ -88,6 +95,30 @@ class ToolRegistry:
             return result
 
         invocation = ToolInvocation(params=params, cwd=cwd)
+
+        # Approval gate for mutating tools (optional — omitted callers behave as
+        # before, i.e. auto-approve).
+        if approval_manager is not None and tool.is_mutating(params):
+            from safety.approval import ApprovalDecision
+
+            context = self._build_approval_context(tool, params, cwd)
+            decision = await approval_manager.check_approval(context)
+
+            if decision == ApprovalDecision.REJECTED:
+                return ToolResult.error_result(
+                    f"Blocked by approval policy: {name} was not allowed to run.",
+                    metadata={"tool_name": name, "approval": "rejected"},
+                )
+            if decision == ApprovalDecision.NEEDS_CONFIRMATION:
+                confirmation = await tool.get_confirmation(invocation)
+                if confirmation is not None:
+                    approved = await approval_manager.request_confirmation(confirmation)
+                    if not approved:
+                        return ToolResult.error_result(
+                            f"Denied by user: {name} was not run.",
+                            metadata={"tool_name": name, "approval": "denied"},
+                        )
+
         try:
             result = await tool.execute(invocation)
             return result
@@ -96,6 +127,33 @@ class ToolRegistry:
             return ToolResult.error_result(
                 f"Internal error: {str(e)}", metadata={"tool_name": name}
             )
+
+    def _build_approval_context(
+        self, tool: Tool, params: dict[str, Any], cwd: Path | None
+    ) -> "ApprovalContext":
+        """Extract the command / affected paths an approval decision needs."""
+        from safety.approval import ApprovalContext
+        from utils.paths import resolve_path
+
+        base = cwd or self.config.cwd
+        command = params.get("command") if tool.name == "shell" else None
+
+        affected_paths: list[Path] = []
+        for key in ("path", "file_path"):
+            raw = params.get(key)
+            if isinstance(raw, str) and raw:
+                try:
+                    affected_paths.append(resolve_path(base, raw))
+                except Exception:
+                    pass
+
+        return ApprovalContext(
+            tool_name=tool.name,
+            params=params,
+            is_mutating=tool.is_mutating(params),
+            affected_paths=affected_paths,
+            command=command,
+        )
 
 
 def create_default_registry(config: Config) -> ToolRegistry:

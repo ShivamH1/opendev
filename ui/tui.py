@@ -109,7 +109,7 @@ _TOOL_LABEL = {
     "memory": "Memory",
 }
 
-SLASH_HINTS = ["/tools", "/mcp", "/context", "/memory", "/config"]
+SLASH_HINTS = ["/help", "/tools", "/mcp", "/compact", "/approval"]
 
 # Claude Code-style "thinking" indicator.
 _STAR_FRAMES = ["✶", "✸", "✹", "✺", "✹", "✷"]
@@ -1014,6 +1014,76 @@ class TUI:
             self._refresh()
         else:
             self.console.print(panel)
+
+    def _emit_panel(self, body: RenderableType, title: str) -> None:
+        panel = Panel(
+            body,
+            box=box.ROUNDED,
+            border_style="border2",
+            style=f"on {PALETTE['card']}",
+            title=Text(title, style="cyan"),
+            title_align="left",
+            padding=(1, 1),
+        )
+        if self._is_tty:
+            self._add(panel)
+            self._refresh()
+        else:
+            self.console.print(panel)
+
+    # Only advertise commands that are actually wired.
+    _COMMANDS = [
+        ("/help", "show this help"),
+        ("/tools", "list available tools"),
+        ("/mcp", "show MCP server status"),
+        ("/clear", "clear the conversation"),
+        ("/compact", "summarize & shrink the context now"),
+        ("/context", "show message count in context"),
+        ("/stats", "show token usage & turns"),
+        ("/model <name>", "switch the model"),
+        ("/approval <mode>", "on-request | auto | auto-edit | never | yolo"),
+        ("/config", "show current config"),
+        ("/exit", "quit"),
+    ]
+
+    def show_help(self) -> None:
+        body = Text()
+        for i, (cmd, desc) in enumerate(self._COMMANDS):
+            body.append(cmd, style="amber")
+            body.append(" " * max(2, 18 - len(cmd)), style="")
+            body.append(desc, style="dim")
+            if i < len(self._COMMANDS) - 1:
+                body.append("\n")
+        self._emit_panel(body, "commands")
+
+    def show_tools(self, tools: list) -> None:
+        if not tools:
+            self._emit_panel(Text("No tools registered.", style="dim"), "tools")
+            return
+        body = Text()
+        ordered = sorted(tools, key=lambda t: t.name)
+        for i, tool in enumerate(ordered):
+            desc = (getattr(tool, "description", "") or "").split("\n")[0][:70]
+            body.append("• ", style="faint")
+            body.append(tool.name, style="ink")
+            body.append(f"  {desc}", style="dim")
+            if i < len(ordered) - 1:
+                body.append("\n")
+        self._emit_panel(body, f"tools · {len(tools)}")
+
+    def show_stats(self, turns: int, usage) -> None:
+        body = Text()
+        body.append(f"turns: {turns}\n", style="dim")
+        if usage is not None:
+            body.append(
+                f"tokens: {getattr(usage, 'total_tokens', 0)} "
+                f"(prompt {getattr(usage, 'prompt_tokens', 0)}, "
+                f"completion {getattr(usage, 'completion_tokens', 0)})",
+                style="dim",
+            )
+        else:
+            body.append("tokens: n/a", style="faint")
+        self._emit_panel(body, "session stats")
 
     def _subagent_marker(self, display_name: str) -> Text:
         return Text.assemble(
