@@ -140,6 +140,7 @@ class Agent:
         self._pending_tool_calls = []
 
     async def __aenter__(self) -> Agent:
+        await self.session.initialize()
         return self
 
     async def __aexit__(
@@ -148,6 +149,7 @@ class Agent:
         exc_val: BaseException | None,
         exc_tb: Any | None,
     ) -> None:
-        if self.session and self.session.client:
+        if self.session and self.session.client and self.session.mcp_manager:
             await self.session.client.close()
+            await self.session.mcp_manager.shutdown()
             self.session = None

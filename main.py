@@ -94,6 +94,9 @@ class CLI:
                     continue
                 if line in ("/exit", "/quit"):
                     break
+                if line == "/mcp":
+                    self._show_mcp()
+                    continue
                 if self._current_task is not None and not self._current_task.done():
                     # Busy: keep the current turn running and line up this one.
                     self.tui.show_queued(line)
@@ -143,6 +146,9 @@ class CLI:
                 continue
             if user_input in ("/exit", "/quit"):
                 break
+            if user_input.strip() == "/mcp":
+                self._show_mcp()
+                continue
             self._current_task = asyncio.create_task(self._process_message(user_input))
             try:
                 await self._current_task
@@ -188,6 +194,22 @@ class CLI:
             ctx_total=self.config.context_window,
             cwd=str(getattr(self.config, "cwd", "") or Path.cwd()),
         )
+        # Reflect real MCP connectivity in the header badge (and a startup note).
+        servers = self._mcp_servers()
+        if servers:
+            connected = sum(1 for s in servers if s.get("status") == "connected")
+            self.tui.set_mcp(connected, len(servers))
+            self.tui.show_mcp_badge(connected, len(servers))
+
+    def _mcp_servers(self) -> list[dict]:
+        session = getattr(self.agent, "session", None)
+        manager = getattr(session, "mcp_manager", None)
+        if manager is None:
+            return []
+        return manager.get_all_servers()
+
+    def _show_mcp(self) -> None:
+        self.tui.show_mcp_servers(self._mcp_servers())
 
     async def _process_message(self, message: str) -> str | None:
         if not self.agent:
