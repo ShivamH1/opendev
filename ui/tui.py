@@ -109,7 +109,7 @@ _TOOL_LABEL = {
     "memory": "Memory",
 }
 
-SLASH_HINTS = ["/tools", "/context", "/memory", "/config"]
+SLASH_HINTS = ["/tools", "/mcp", "/context", "/memory", "/config"]
 
 # Claude Code-style "thinking" indicator.
 _STAR_FRAMES = ["✶", "✸", "✹", "✺", "✹", "✷"]
@@ -220,6 +220,8 @@ class TUI:
         self._cwd = ""
         self._ctx_used = 0
         self._ctx_total = 0
+        self._mcp_connected = 0
+        self._mcp_total = 0
         self._busy = False
 
         self._input_buffer = ""
@@ -270,6 +272,11 @@ class TUI:
             self._ctx_total = ctx_total
         if cwd is not None:
             self._cwd = cwd
+
+    def set_mcp(self, connected: int, total: int) -> None:
+        """Record MCP server counts for the persistent header badge."""
+        self._mcp_connected = connected
+        self._mcp_total = total
 
     def set_notice(self, message: str | None) -> None:
         """Show a transient hint on the footer (e.g. 'press ctrl+c again to exit')."""
@@ -843,6 +850,12 @@ class TUI:
         if cwd:
             left.append("  ·  ", style="faint")
             left.append(cwd, style="faint")
+        if self._mcp_total:
+            ok = self._mcp_connected == self._mcp_total
+            dot = "green" if ok else ("amber2" if self._mcp_connected else "red")
+            left.append("  ·  ", style="faint")
+            left.append("● ", style=dot)
+            left.append(f"mcp {self._mcp_connected}/{self._mcp_total}", style="dim")
 
         right = Text()
         if self._ctx_total:
@@ -945,9 +958,54 @@ class TUI:
         )
         self._refresh()
 
-    def show_mcp_badge(self, servers: int = 2) -> None:
-        self._add(Text.assemble(("● ", "green"), (f"mcp · {servers} servers", "dim")))
+    def show_mcp_badge(self, connected: int, total: int) -> None:
+        """One-line transcript note of MCP connectivity at startup."""
+        if not total:
+            return
+        ok = connected == total
+        dot = "green" if ok else ("amber2" if connected else "red")
+        self._add(
+            Text.assemble(
+                ("● ", dot),
+                (f"mcp · {connected}/{total} server(s) connected", "dim"),
+            )
+        )
         self._refresh()
+
+    def show_mcp_servers(self, servers: list[dict[str, Any]]) -> None:
+        """Render the /mcp panel: one row per server with status + tool count."""
+        if not servers:
+            body: RenderableType = Text(
+                "No MCP servers configured. Add [mcp_servers.<name>] to "
+                ".opendev/config.toml.",
+                style="dim",
+            )
+        else:
+            body = Text()
+            for i, s in enumerate(servers):
+                status = str(s.get("status", "unknown"))
+                ok = status == "connected"
+                dot = "green" if ok else "red"
+                body.append("● ", style=dot)
+                body.append(str(s.get("name", "")), style="ink")
+                body.append(f"  {status}", style="green" if ok else "red")
+                body.append(f"  ·  {s.get('tools', 0)} tools", style="faint")
+                if i < len(servers) - 1:
+                    body.append("\n")
+        panel = Panel(
+            body,
+            box=box.ROUNDED,
+            border_style="border2",
+            style=f"on {PALETTE['card']}",
+            title=Text("mcp servers", style="cyan"),
+            title_align="left",
+            padding=(1, 1),
+        )
+        if self._is_tty:
+            self._add(panel)
+            self._refresh()
+        else:
+            self.console.print(panel)
 
     def _subagent_marker(self, display_name: str) -> Text:
         return Text.assemble(

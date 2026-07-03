@@ -49,7 +49,14 @@ def run_demo() -> None:
     tui.show_subagent("test-writer")
     tui.show_compaction("context compacted · pruned 12 old tool outputs, ~8k reclaimed")
     tui.show_loop("repeated tool call detected — pausing to re-plan")
-    tui.show_mcp_badge(2)
+    tui.set_mcp(2, 2)
+    tui.show_mcp_badge(2, 2)
+    tui.show_mcp_servers(
+        [
+            {"name": "filesystem", "status": "connected", "tools": 8},
+            {"name": "github", "status": "error", "tools": 0},
+        ]
+    )
     tui.show_approval(
         "client/llm_client.py",
         ["+def retry_with_backoff(self, attempt):", "-def retry(self):"],
