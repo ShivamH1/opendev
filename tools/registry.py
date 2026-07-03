@@ -13,6 +13,7 @@ from tools.base import Tool
 if TYPE_CHECKING:
     from config.config import Config
     from safety.approval import ApprovalManager, ApprovalContext
+    from hooks.hook_system import HookSystem
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ class ToolRegistry:
         params: dict[str, Any],
         cwd: Path | None,
         approval_manager: "ApprovalManager | None" = None,
+        hook_system: "HookSystem | None" = None,
     ):
         tool = self.get(name)
 
@@ -119,14 +121,21 @@ class ToolRegistry:
                             metadata={"tool_name": name, "approval": "denied"},
                         )
 
+        if hook_system is not None:
+            await hook_system.trigger_before_tool(name, params)
+
         try:
             result = await tool.execute(invocation)
-            return result
         except Exception as e:
             logger.exception(f"The tool {name} caused an error.")
-            return ToolResult.error_result(
+            result = ToolResult.error_result(
                 f"Internal error: {str(e)}", metadata={"tool_name": name}
             )
+
+        if hook_system is not None:
+            await hook_system.trigger_after_tool(name, params, result)
+
+        return result
 
     def _build_approval_context(
         self, tool: Tool, params: dict[str, Any], cwd: Path | None

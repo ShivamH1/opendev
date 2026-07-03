@@ -8,6 +8,7 @@ from context.manager import ContextManager
 from context.compaction import ChatCompactor
 from context.loop_detector import LoopDetector
 from safety.approval import ApprovalManager
+from hooks.hook_system import HookSystem
 from tools.registry import create_default_registry
 from tools.builtin.memory import load_user_memory_text
 from client.response import TokenUsage
@@ -33,6 +34,7 @@ class Session:
         self.chat_compactor = ChatCompactor(self.client)
         self.loop_detector = LoopDetector()
         self.approval_manager = ApprovalManager(config.approval_policy, config.cwd)
+        self.hook_system = HookSystem(config)
 
         self._total_usage: TokenUsage | None = None
         self.session_id: str = str(uuid.uuid4())

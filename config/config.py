@@ -16,6 +16,29 @@ class ApprovalPolicy(str, Enum):
     YOLO = "yolo"
 
 
+class HookTrigger(str, Enum):
+    BEFORE_AGENT = "before_agent"
+    AFTER_AGENT = "after_agent"
+    BEFORE_TOOL = "before_tool"
+    AFTER_TOOL = "after_tool"
+    ON_ERROR = "on_error"
+
+
+class HookConfig(BaseModel):
+    name: str
+    trigger: HookTrigger
+    command: str | None = None  # e.g. "python3 scripts/lint.py"
+    script: str | None = None  # inline shell script body
+    timeout_sec: float = 30
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_hook(self) -> HookConfig:
+        if not self.command and not self.script:
+            raise ValueError("Hook must have either 'command' or 'script'")
+        return self
+
+
 class ModelConfig(BaseModel):
     # Resolved at construction time (after .env is loaded), not at import.
     name: str = Field(default_factory=lambda: os.getenv("MODEL_NAME", ""))
@@ -73,6 +96,8 @@ class Config(BaseModel):
     )
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
     approval_policy: ApprovalPolicy = Field(default=ApprovalPolicy.ON_REQUEST)
+    hooks_enabled: bool = False
+    hooks: list[HookConfig] = Field(default_factory=list)
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
     allowed_tools: list[str] | None = Field(
