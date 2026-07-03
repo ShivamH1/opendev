@@ -29,12 +29,12 @@ class ToolRegistry:
         self._tools[tool.name] = tool
         logger.info(f"Registered tool: {tool.name}")
 
-    def register_mcp_tool(self, name: str, tool: Tool) -> None:
-        if name in self._mcp_tools:
-            logger.warning(f"Overwriting existing tool; {name}")
+    def register_mcp_tool(self, tool: Tool) -> None:
+        if tool.name in self._mcp_tools:
+            logger.warning(f"Overwriting existing MCP tool; {tool.name}")
 
-        self._mcp_tools[name] = tool
-        logger.info(f"Registered MCP tool: {name}")
+        self._mcp_tools[tool.name] = tool
+        logger.info(f"Registered MCP tool: {tool.name}")
 
     def unregister_tool(self, name: str) -> bool:
         if name in self._tools:

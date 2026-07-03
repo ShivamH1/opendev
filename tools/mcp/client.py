@@ -46,7 +46,7 @@ class MCPClient:
                 command=self.config.command,
                 args=list(self.config.args),
                 env=env,
-                cwd=str(self.config.cwd) or str(self.cwd),
+                cwd=str(self.config.cwd) if self.config.cwd else str(self.cwd),
                 log_file=Path(os.devnull),
             )
         else:
@@ -61,14 +61,13 @@ class MCPClient:
         try:
             self._client = Client(transport=self._create_transport())
             await self._client.__aenter__()
+            tools = await self._client.list_tools()
 
-            tool_results = await self._client.list_tools()
-
-            for tool in tool_results.tools:
+            for tool in tools:
                 self._tools[tool.name] = MCPToolInfo(
                     name=tool.name,
-                    description=tool.description,
-                    input_schema=tool.input_schema,
+                    description=tool.description or "",
+                    input_schema=tool.inputSchema or {},
                     server_name=self.name,
                 )
 
@@ -89,7 +88,9 @@ class MCPClient:
         if not self._client or self.status != MCPServerStatus.CONNECTED:
             raise RuntimeError(f"Not connected to server {self.name}")
 
-        result = await self._client.call_tool(tool_name, arguments)
+        result = await self._client.call_tool(
+            tool_name, arguments, raise_on_error=False
+        )
 
         output = []
         for item in result.content:

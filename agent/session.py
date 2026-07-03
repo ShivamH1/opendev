@@ -38,10 +38,10 @@ class Session:
         await self.mcp_manager.initialize()
         self.mcp_manager.register_tools(self.tool_registry)
 
-        self.discovery_manager.discover_all()
+        self.discovery_manager.discovery_all()
         self.context_manager = ContextManager(
             config=self.config,
-            user_memory=self._load_memory(),
+            user_memory=load_user_memory_text(),
             tools=self.tool_registry.get_tools(),
         )
 

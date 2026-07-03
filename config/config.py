@@ -61,7 +61,7 @@ class Config(BaseModel):
     shell_environment: ShellEnvironmentPolicy = Field(
         default_factory=ShellEnvironmentPolicy
     )
-    mcp_server: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
     allowed_tools: list[str] | None = Field(

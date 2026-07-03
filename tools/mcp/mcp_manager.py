@@ -1,9 +1,12 @@
 import asyncio
+import logging
 from typing import Any
 from config.config import Config
 from tools.mcp.client import MCPClient, MCPServerStatus
 from tools.mcp.mcp_tool import MCPTool
 from tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class MCPManager:
@@ -31,15 +34,24 @@ class MCPManager:
                 cwd=self.config.cwd,
             )
 
+        names = list(self._clients.keys())
         connection_tasks = [
             asyncio.wait_for(
-                client.connect(),
-                timeout=client.config.startup_time,
+                self._clients[name].connect(),
+                timeout=self._clients[name].config.startup_time,
             )
-            for name, client in self._clients.items()
+            for name in names
         ]
 
-        await asyncio.gather(*connection_tasks, return_exceptions=True)
+        results = await asyncio.gather(*connection_tasks, return_exceptions=True)
+
+        # Don't let one unreachable server abort startup, but make failures
+        # visible instead of silently registering no tools.
+        for name, result in zip(names, results):
+            if isinstance(result, Exception):
+                logger.warning(
+                    "MCP server %r failed to connect: %s", name, result
+                )
 
         self._initialized = True
 
