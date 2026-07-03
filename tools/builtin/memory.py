@@ -1,8 +1,46 @@
 from config.loader import get_data_dir
 import json
+from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, Field
 from tools.base import Tool, ToolInvocation, ToolKind, ToolResult
+
+MEMORY_FILE_NAME = "user_memory.json"
+
+
+def get_memory_path() -> Path:
+    return get_data_dir() / MEMORY_FILE_NAME
+
+
+def load_user_memory() -> dict:
+    """Read the persisted memory store as ``{"entries": {...}}``.
+
+    Shared by the ``memory`` tool and by session startup so the JSON layout
+    lives in exactly one place. Never raises — a missing or corrupt file yields
+    an empty store.
+    """
+    path = get_memory_path()
+    if not path.exists():
+        return {"entries": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"entries": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        return {"entries": {}}
+    return data
+
+
+def load_user_memory_text() -> str | None:
+    """Formatted memory entries for injection into the system prompt.
+
+    Returns ``None`` when there is nothing remembered, so callers can skip the
+    memory section entirely rather than emit an empty heading.
+    """
+    entries = load_user_memory().get("entries", {})
+    if not entries:
+        return None
+    return "\n".join(f"- {key}: {value}" for key, value in entries.items())
 
 
 class MemoryParams(BaseModel):
@@ -26,26 +64,12 @@ class MemoryTool(Tool):
     schema = MemoryParams
 
     def _load_memory(self) -> dict:
-        data_dir = get_data_dir()
-        data_dir.mkdir(parents=True, exist_ok=True)
-        path = data_dir / "user_memory.json"
-
-        if not path.exists():
-            return {"entries": {}}
-
-        try:
-            content = path.read_text(encoding="utf-8")
-            return json.loads(content)
-        except json.JSONDecodeError:
-            return {"entries": {}}
-        except Exception as e:
-            print(f"Error loading memory: {e}")
-            return {"entries": {}}
+        return load_user_memory()
 
     def _save_memory(self, memory: dict):
         data_dir = get_data_dir()
         data_dir.mkdir(parents=True, exist_ok=True)
-        path = data_dir / "user_memory.json"
+        path = data_dir / MEMORY_FILE_NAME
 
         try:
             path.write_text(

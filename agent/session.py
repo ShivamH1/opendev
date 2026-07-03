@@ -1,9 +1,11 @@
+from tools.discovery import ToolDiscoveryManager
 from datetime import datetime
 import uuid
 from config.config import Config
 from client.llm_client import LLMClient
 from context.manager import ContextManager
 from tools.registry import create_default_registry
+from tools.builtin.memory import load_user_memory_text
 from client.response import TokenUsage
 
 
@@ -11,8 +13,18 @@ class Session:
     def __init__(self, config: Config):
         self.config = config
         self.client = LLMClient(config)
-        self.context_manager = ContextManager(config)
         self.tool_registry = create_default_registry(config)
+        self.discovery_manager = ToolDiscoveryManager(
+            config=config,
+            registry=self.tool_registry,
+        )
+        self.discovery_manager.discovery_all()
+
+        self.context_manager = ContextManager(
+            config=config,
+            user_memory=load_user_memory_text(),
+            tools=self.tool_registry.get_tools(),
+        )
         self._total_usage: TokenUsage | None = None
         self.session_id: str = str(uuid.uuid4())
         self.created_at: datetime = datetime.now()
