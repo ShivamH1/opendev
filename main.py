@@ -25,9 +25,10 @@ class CLI:
         self._current_task: asyncio.Task | None = None
         self._prev_sigint = None
         self._msg_queue: asyncio.Queue = asyncio.Queue()
+        self._approval_future: asyncio.Future | None = None
 
     async def run_single(self, message: str) -> str | None:
-        async with Agent(self.config) as agent:
+        async with Agent(self.config, confirmation_callback=self._confirm) as agent:
             self.agent = agent
             self._init_status(agent)
             final = await self._process_message(message)
@@ -38,7 +39,7 @@ class CLI:
             return final
 
     async def run_interactive(self) -> None:
-        async with Agent(self.config) as agent:
+        async with Agent(self.config, confirmation_callback=self._confirm) as agent:
             self.agent = agent
             self._init_status(agent)
             self.tui.start()
@@ -71,6 +72,10 @@ class CLI:
                     break
 
                 if kind == "interrupt":
+                    # A pending approval is denied by ^C rather than cancelling.
+                    if self._approval_future is not None and not self._approval_future.done():
+                        self._approval_future.set_result(False)
+                        continue
                     task = self._current_task
                     if task is not None and not task.done():
                         # Stop the running turn and drop anything queued behind
@@ -87,6 +92,11 @@ class CLI:
                     continue
 
                 # kind == "submit"
+                # If a tool is awaiting approval, this keystroke is the answer.
+                if self._approval_future is not None and not self._approval_future.done():
+                    self._resolve_approval(payload)
+                    continue
+
                 interrupt_armed = False
                 self.tui.clear_notice()
                 line = payload.strip()
@@ -94,8 +104,7 @@ class CLI:
                     continue
                 if line in ("/exit", "/quit"):
                     break
-                if line == "/mcp":
-                    self._show_mcp()
+                if line.startswith("/") and await self._handle_command(line):
                     continue
                 if self._current_task is not None and not self._current_task.done():
                     # Busy: keep the current turn running and line up this one.
@@ -146,8 +155,7 @@ class CLI:
                 continue
             if user_input in ("/exit", "/quit"):
                 break
-            if user_input.strip() == "/mcp":
-                self._show_mcp()
+            if user_input.startswith("/") and await self._handle_command(user_input):
                 continue
             self._current_task = asyncio.create_task(self._process_message(user_input))
             try:
@@ -210,6 +218,125 @@ class CLI:
 
     def _show_mcp(self) -> None:
         self.tui.show_mcp_servers(self._mcp_servers())
+
+    # ── approval ────────────────────────────────────────────────────────────
+    def _approval_view(self, confirmation) -> tuple[str, list[str] | None]:
+        name = confirmation.tool_name
+        params = confirmation.params or {}
+        if name == "shell":
+            return f"run shell command: {params.get('command', '')}", None
+        path = params.get("path") or params.get("file_path") or ""
+        return f"{name} → {path}", None
+
+    async def _confirm(self, confirmation) -> bool:
+        """Confirmation callback handed to the ApprovalManager.
+
+        In the interactive TTY the decision is resolved by the input loop
+        (type ``a`` to allow, ``d`` to deny). Elsewhere (one-shot / piped) fall
+        back to a blocking prompt.
+        """
+        label, diff = self._approval_view(confirmation)
+
+        if self.tui.is_tty and self.tui._reader_started:
+            loop = asyncio.get_running_loop()
+            self._approval_future = loop.create_future()
+            self.tui.show_approval(label, diff)
+            self.tui.set_notice("approve?  a = allow · d = deny")
+            try:
+                return await self._approval_future
+            finally:
+                self._approval_future = None
+                self.tui.clear_notice()
+
+        try:
+            ans = (
+                await asyncio.to_thread(input, f"Allow {label}? [a/d]: ")
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans in ("a", "y", "yes", "allow", "")
+
+    def _resolve_approval(self, payload: str) -> None:
+        if self._approval_future is not None and not self._approval_future.done():
+            allow = payload.strip().lower() in ("a", "y", "yes", "allow", "")
+            self._approval_future.set_result(allow)
+
+    # ── slash commands ──────────────────────────────────────────────────────
+    async def _handle_command(self, line: str) -> bool:
+        """Handle a local slash command. Returns True if it was one."""
+        if not line.startswith("/"):
+            return False
+        parts = line.split()
+        cmd = parts[0]
+        arg = line[len(cmd):].strip()
+        session = getattr(self.agent, "session", None)
+
+        if cmd == "/help":
+            self.tui.show_help()
+        elif cmd == "/mcp":
+            self._show_mcp()
+        elif cmd == "/tools":
+            self.tui.show_tools(session.tool_registry.get_tools() if session else [])
+        elif cmd == "/clear":
+            if session:
+                session.context_manager.clear()
+                session.loop_detector.clear()
+            self.tui.set_notice("conversation cleared")
+        elif cmd == "/stats":
+            self.tui.show_stats(
+                turns=getattr(session, "_turn_count", 0) if session else 0,
+                usage=getattr(session, "_total_usage", None) if session else None,
+            )
+        elif cmd == "/context":
+            n = session.context_manager.message_count if session else 0
+            self.tui.set_notice(f"{n} messages in context")
+        elif cmd == "/model":
+            if arg:
+                self.config.model_name = arg
+                self.tui.set_status(model=arg)
+                self.tui.set_notice(f"model set to {arg}")
+            else:
+                self.tui.set_notice(f"model: {self.config.model_name}")
+        elif cmd == "/approval":
+            self._set_approval(arg, session)
+        elif cmd == "/config":
+            self.tui.set_notice(
+                f"model={self.config.model_name} · approval="
+                f"{self.config.approval_policy.value} · max_turns={self.config.max_turns}"
+            )
+        elif cmd == "/compact":
+            await self._force_compact(session)
+        else:
+            self.tui.set_notice(f"unknown command: {cmd}")
+        return True
+
+    def _set_approval(self, arg: str, session) -> None:
+        from config.config import ApprovalPolicy
+
+        try:
+            policy = ApprovalPolicy(arg)
+        except ValueError:
+            valid = ", ".join(p.value for p in ApprovalPolicy)
+            self.tui.set_notice(f"invalid approval mode. options: {valid}")
+            return
+        self.config.approval_policy = policy
+        if session:
+            session.approval_manager.approval_policy = policy
+        self.tui.set_notice(f"approval policy: {policy.value}")
+
+    async def _force_compact(self, session) -> None:
+        if not session:
+            return
+        cm = session.context_manager
+        summary, usage = await session.chat_compactor.compress(cm)
+        if summary:
+            cm.replace_with_summary(summary)
+            if usage:
+                cm.set_latest_usage(usage)
+                cm.add_usage(usage)
+            self.tui.show_compaction("context compacted on request")
+        else:
+            self.tui.set_notice("nothing to compact yet")
 
     async def _process_message(self, message: str) -> str | None:
         if not self.agent:
