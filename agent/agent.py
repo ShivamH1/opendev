@@ -4,6 +4,7 @@ from client.response import ToolCall, StreamEventType
 from tools.base import ToolResult
 from agent.events import AgentEvent, AgentEventType
 from config.config import Config
+from prompts.system import create_loop_breaker_prompt
 from typing import AsyncGenerator, Any
 
 
@@ -43,6 +44,20 @@ class Agent:
                 )
                 break
 
+            # Compact the history before it overflows the context window.
+            if self.session.context_manager.needs_compression():
+                summary, usage = await self.session.chat_compactor.compress(
+                    self.session.context_manager
+                )
+                if summary:
+                    self.session.context_manager.replace_with_summary(summary)
+                    if usage:
+                        self.session.context_manager.set_latest_usage(usage)
+                        self.session.context_manager.add_usage(usage)
+                    yield AgentEvent.compacted(
+                        "context compacted · summarized prior work to free space"
+                    )
+
             response_text = ""
             tools_schemas = self.session.tool_registry.get_schemas()
             tool_calls: list[ToolCall] = []
@@ -80,6 +95,10 @@ class Agent:
                             if self.session._total_usage is None
                             else self.session._total_usage + event.usage
                         )
+                        # Mirror usage into the context manager so it can decide
+                        # when the window is nearly full and needs compaction.
+                        self.session.context_manager.set_latest_usage(event.usage)
+                        self.session.context_manager.add_usage(event.usage)
                 elif event.type == StreamEventType.ERROR:
                     yield AgentEvent.agent_error(event.error or "Unknown error occured")
 
@@ -91,12 +110,21 @@ class Agent:
 
             if response_text:
                 yield AgentEvent.text_complete(response_text)
+                self.session.loop_detector.record_action(
+                    "response", text=response_text
+                )
 
             if not tool_calls:
+                self.session.context_manager.prune_tool_outputs()
                 break
 
             for tc in tool_calls:
                 yield AgentEvent.tool_run_start(tc)
+
+                self.session.loop_detector.record_action(
+                    "tool_call", tool_name=tc.name, args=tc.arguments or {}
+                )
+
                 try:
                     result = await self.session.tool_registry.invoke(
                         tc.name, tc.arguments or {}, cwd=cwd
@@ -120,6 +148,17 @@ class Agent:
                     t for t in self._pending_tool_calls if t.call_id != tc.call_id
                 ]
                 yield AgentEvent.tool_run_complete(tc, result)
+
+            # If the model is stuck repeating actions, nudge it to change course.
+            loop_reason = self.session.loop_detector.check_for_loop()
+            if loop_reason:
+                self.session.context_manager.add_user_message(
+                    create_loop_breaker_prompt(loop_reason)
+                )
+                yield AgentEvent.loop_detected(loop_reason)
+
+            # Reclaim space from stale tool outputs after each tool-using turn.
+            self.session.context_manager.prune_tool_outputs()
 
     def reconcile_interrupt(self) -> None:
         """Make the conversation valid again after an interrupted run.
