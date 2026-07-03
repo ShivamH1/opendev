@@ -1043,6 +1043,12 @@ class TUI:
         ("/model <name>", "switch the model"),
         ("/approval <mode>", "on-request | auto | auto-edit | never | yolo"),
         ("/config", "show current config"),
+        ("/save", "save the current session"),
+        ("/sessions", "list saved sessions"),
+        ("/resume <id>", "resume a saved session"),
+        ("/checkpoint [name]", "snapshot the conversation"),
+        ("/checkpoints", "list checkpoints"),
+        ("/restore <id>", "restore a checkpoint (conversation only)"),
         ("/exit", "quit"),
     ]
 
@@ -1070,6 +1076,22 @@ class TUI:
             if i < len(ordered) - 1:
                 body.append("\n")
         self._emit_panel(body, f"tools · {len(tools)}")
+
+    def show_saved(self, items: list, title: str) -> None:
+        if not items:
+            self._emit_panel(Text(f"No {title}.", style="dim"), title)
+            return
+        body = Text()
+        for i, it in enumerate(items):
+            body.append("• ", style="faint")
+            body.append(str(it.get("id", "")), style="ink")
+            body.append(
+                f"  turns {it.get('turn_count', 0)} · {it.get('updated_at', '')}",
+                style="dim",
+            )
+            if i < len(items) - 1:
+                body.append("\n")
+        self._emit_panel(body, title)
 
     def show_stats(self, turns: int, usage) -> None:
         body = Text()

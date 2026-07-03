@@ -232,3 +232,26 @@ I'll continue with the REMAINING tasks only, starting from where we left off."""
 
     def clear(self) -> None:
         self._messages = []
+
+    # ── persistence ─────────────────────────────────────────────────────────
+    def export_messages(self) -> list[dict[str, Any]]:
+        """Serialize the conversation (without the system prompt) for snapshots."""
+        return [item.to_dict() for item in self._messages]
+
+    def import_messages(self, messages: list[dict[str, Any]]) -> None:
+        """Rebuild the conversation from exported dicts (system prompt excluded)."""
+        self._messages = []
+        for m in messages:
+            if m.get("role") == "system":
+                continue
+            content = m.get("content")
+            self._messages.append(
+                MessageItem(
+                    role=m.get("role", "user"),
+                    content=content,
+                    tool_calls=m.get("tool_calls"),
+                    tool_call_id=m.get("tool_call_id"),
+                    name=m.get("name"),
+                    token_count=count_tokens(content or "", self._model),
+                )
+            )
