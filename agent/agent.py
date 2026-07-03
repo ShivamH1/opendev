@@ -21,6 +21,7 @@ class Agent:
         self._pending_tool_calls: list[ToolCall] = []
 
     async def run(self, message: str):
+        await self.session.hook_system.trigger_before_agent(message)
         yield AgentEvent.agent_start(message)
 
         self.session.context_manager.add_user_message(message)
@@ -28,12 +29,17 @@ class Agent:
         self._pending_tool_calls = []
 
         final_response: str | None = None
-        async for event in self._agentic_loop():
-            yield event
+        try:
+            async for event in self._agentic_loop():
+                yield event
 
-            if event.type == AgentEventType.TEXT_COMPLETE:
-                final_response = event.data.get("text_complete")
+                if event.type == AgentEventType.TEXT_COMPLETE:
+                    final_response = event.data.get("text_complete")
+        except Exception as e:
+            await self.session.hook_system.trigger_on_error(e)
+            raise
 
+        await self.session.hook_system.trigger_after_agent(message, final_response)
         yield AgentEvent.agent_end(final_response, usage=self.session._total_usage)
 
     async def _agentic_loop(self) -> AsyncGenerator[AgentEvent, None]:
@@ -137,6 +143,7 @@ class Agent:
                         tc.arguments or {},
                         cwd=cwd,
                         approval_manager=self.session.approval_manager,
+                        hook_system=self.session.hook_system,
                     )
                     content = (
                         result.output

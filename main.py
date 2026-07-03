@@ -26,6 +26,7 @@ class CLI:
         self._prev_sigint = None
         self._msg_queue: asyncio.Queue = asyncio.Queue()
         self._approval_future: asyncio.Future | None = None
+        self._pm = None  # lazily-created PersistenceManager
 
     async def run_single(self, message: str) -> str | None:
         async with Agent(self.config, confirmation_callback=self._confirm) as agent:
@@ -306,9 +307,83 @@ class CLI:
             )
         elif cmd == "/compact":
             await self._force_compact(session)
+        elif cmd == "/save":
+            if session:
+                self._persistence().save_session(self._snapshot(session))
+                self.tui.set_notice(f"session saved: {session.session_id}")
+        elif cmd == "/sessions":
+            self.tui.show_saved(self._persistence().list_sessions(), "saved sessions")
+        elif cmd == "/resume":
+            await self._restore(arg, kind="session")
+        elif cmd == "/checkpoint":
+            if session:
+                cid = self._persistence().save_checkpoint(
+                    self._snapshot(session), arg or None
+                )
+                self.tui.set_notice(f"checkpoint created: {cid}")
+        elif cmd == "/checkpoints":
+            self.tui.show_saved(self._persistence().list_checkpoints(), "checkpoints")
+        elif cmd == "/restore":
+            await self._restore(arg, kind="checkpoint")
         else:
             self.tui.set_notice(f"unknown command: {cmd}")
         return True
+
+    # ── persistence ─────────────────────────────────────────────────────────
+    def _persistence(self):
+        if self._pm is None:
+            from agent.persistence import PersistenceManager
+
+            self._pm = PersistenceManager()
+        return self._pm
+
+    def _snapshot(self, session):
+        from agent.persistence import SessionSnapshot
+
+        return SessionSnapshot(
+            session_id=session.session_id,
+            created_at=session.created_at,
+            updated_at=session.updated_at,
+            turn_count=session._turn_count,
+            messages=session.context_manager.export_messages(),
+            total_usage=session.context_manager.total_usage,
+        )
+
+    async def _restore(self, arg: str, kind: str) -> None:
+        verb = "resume" if kind == "session" else "restore"
+        if not arg:
+            self.tui.set_notice(f"usage: /{verb} <id>")
+            return
+        pm = self._persistence()
+        snap = pm.load_session(arg) if kind == "session" else pm.load_checkpoint(arg)
+        if snap is None:
+            self.tui.set_notice(f"{kind} not found: {arg}")
+            return
+        await self._rebuild_session(snap)
+        self.tui.set_notice(
+            f"restored {kind}: {arg} · {snap.turn_count} turns "
+            f"({snap.session_id})"
+        )
+
+    async def _rebuild_session(self, snapshot) -> None:
+        from agent.session import Session
+
+        new = Session(self.config)
+        new.approval_manager.confirmation_callback = self._confirm
+        await new.initialize()
+        new.session_id = snapshot.session_id
+        new.created_at = snapshot.created_at
+        new.updated_at = snapshot.updated_at
+        new._turn_count = snapshot.turn_count
+        new.context_manager.total_usage = snapshot.total_usage
+        new.context_manager.import_messages(snapshot.messages)
+
+        old = self.agent.session
+        self.agent.session = new
+        if old is not None:
+            await old.client.close()
+            await old.mcp_manager.shutdown()
+        self._init_status(self.agent)
 
     def _set_approval(self, arg: str, session) -> None:
         from config.config import ApprovalPolicy

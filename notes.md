@@ -19,11 +19,23 @@ graph TD
     Client <--> |Unified StreamEvents| Session
     Session --> |discovery_all| Discovery[discovery.py ToolDiscoveryManager]
     Discovery --> |Registers Discovered Tools| Registry
+    Session --> |initialize| MCP[mcp_manager.py MCPManager]
+    MCP --> |connects & queries| MCPClient[tools/mcp/client.py MCPClient]
+    MCP --> |registers MCPTool| Registry
     Registry --> |Execute| Builtins[tools/builtin/ read_file, etc.]
     Registry --> |Execute| SubAgent[subagents/subagents.py SubAgent]
+    Registry --> |Execute| MCPTool[tools/mcp/mcp_tool.py MCPTool]
     SubAgent --> |Spawns & Runs| Agent
+    MCPTool --> |calls tool| MCPClient
     Builtins --> |Verify Command| Safety[safety/commands.py Safety]
     Context --> |get_system_prompt| Prompts[prompts/system.py PromptManager]
+    Agent --> |compress on overflow| Compactor[context/compaction.py ChatCompactor]
+    Agent --> |record & check actions| Loop[context/loop_detector.py LoopDetector]
+    Agent --> |before/after agent, on_error| Hooks[hooks/hook_system.py HookSystem]
+    Registry --> |gate mutating tools| Approval[safety/approval.py ApprovalManager]
+    Registry --> |before/after tool| Hooks
+    CLI --> |save / resume / checkpoint| Persistence[agent/persistence.py PersistenceManager]
+    Persistence <--> |SessionSnapshot JSON| Context
 ```
 
 - **TUI/CLI Layer (`main.py`, `ui/tui.py`)**: Responsible for presenting colored console output. It consumes high-level `AgentEvent` objects and is entirely agnostic of the underlying LLM schemas, JSON parsing, or network calls.
@@ -35,7 +47,11 @@ graph TD
 - **Prompt Layer ([system.py](file:///d:/Projects/OpenDev/prompts/system.py))**: Dynamically constructs the system prompt supplied to the LLM. It maps the dynamic list of active tools (including custom discovered tools and sub-agents) to generate an **Available Tools** manifest, and appends persistent preferences retrieved from **User Memory** (`load_user_memory_text()`) to personalize model behavior.
 - **Tool Registry Layer ([registry.py](file:///d:/Projects/OpenDev/tools/registry.py), `tools/base.py`)**: Discovers, registers, validates, and runs python tools safely, converting their schemas to the structure expected by the OpenAI API.
 - **Subagents Layer ([subagents.py](file:///d:/Projects/OpenDev/subagents/subagents.py))**: Implements specialized assistant agents running recursively under isolated environments, enabling task delegation with restricted tool subsets and strict limits (e.g., codebase investigation and code review).
-- **Safety Layer (`safety/`)**: Centrally detects destructive or host-endangering shell commands using precompiled regular expressions (avoiding basic substring evasion like flag reordering or extra spaces).
+- **Custom Tool Discovery Layer ([discovery.py](file:///d:/Projects/OpenDev/tools/discovery.py))**: Scans project-local (`.opendev/tools`) and user-global config directories for Python classes subclassing `Tool`, dynamically importing and namespacing them to prevent naming collisions.
+- **Model Context Protocol (MCP) Layer ([mcp_manager.py](file:///d:/Projects/OpenDev/tools/mcp/mcp_manager.py), `tools/mcp/client.py`, `tools/mcp/mcp_tool.py`)**: Establishes dynamic stdio and SSE-based connections to Model Context Protocol servers, auto-registering their tools as subclassed `Tool` wrappers.
+- **Safety Layer (`safety/`)**: Two responsibilities. (1) `commands.py` centrally detects destructive shell commands using precompiled regexes (avoiding substring evasion like flag reordering or extra spaces) and classifies known read-only commands as safe. (2) `approval.py` (`ApprovalManager`) is the policy engine that gates *mutating* tool calls before they run — approve / reject / ask — driven by `config.approval_policy`.
+- **Hooks Layer (`hooks/hook_system.py`)**: Runs user-declared shell commands/scripts at lifecycle points (before/after agent, before/after tool, on_error), passing context via `AI_AGENT_*` environment variables. Fire-and-forget: it observes and reacts but cannot veto a call.
+- **Persistence Layer (`agent/persistence.py`)**: Serializes a conversation to a `SessionSnapshot` JSON under the platform data dir — `sessions/` (save/resume) and `checkpoints/` (snapshot/restore). Conversation state only; it does not snapshot the filesystem.
 - **Utility Layer (`utils/`)**: Provides path resolution and directory validation (`paths.py`), token counting and text truncation (`text.py`), and unified agent/config exception wrappers (`errors.py`).
 
 ---
@@ -109,19 +125,20 @@ Query LLM Client ──► Are Tool Calls Requested? ──► [No] ──► En
 ```
 
 ### The Code Loop (`agent.py`)
-To enable this behavior, the `_agentic_loop()` uses a stateful `while True:` structure:
+`Agent.run(message)` first fires the `before_agent` hook, appends the user message, then drains `_agentic_loop()`, and finally fires the `after_agent` hook (or `on_error` if the loop raised). `_agentic_loop()` is a stateful `while True:` structure:
 
-1. **Increment Turn**: Increment the session's turn count and update the update timestamp (`session.increment_count()`).
-2. **Query LLM**: Call `chat_completion` using the session's context manager.
-3. **Accumulate Events**:
-   - Stream `TEXT_DELTA` (answering text) or `TOOL_CALL_START` / `TOOL_CALL_DELTA` (arguments) to the UI.
-   - Accumulate any completed `ToolCall`s in a local list.
-4. **Save History**: Once completion finishes, record the assistant message (along with any tool calls) in the `session.context_manager`.
-5. **Exit Check**: If no tool calls were requested in this turn, the conversation is finished. Break the loop.
-6. **Tool Execution**:
-   - For each requested tool call, run `session.tool_registry.invoke(name, arguments, cwd)`.
-   - Record the outcome in `session.context_manager` as a `"role": "tool"` message containing the matching `tool_call_id`.
-7. **Recurse**: Loop back to step 1. The next completion call will contain the tool results, allowing the LLM to inspect the output and either call another tool or generate its final response.
+1. **Turn guard**: Increment the turn count; break with an `agent_error` if `iterations > config.max_turns`.
+2. **Compaction check**: If `context_manager.needs_compression()` (latest usage > 80% of the window), call `chat_compactor.compress()` → `replace_with_summary()` and emit a `COMPACTED` event *before* querying (see §13).
+3. **Query LLM**: Call `chat_completion` with the current messages + tool schemas.
+4. **Accumulate Events**: Stream `TEXT_DELTA` / `TOOL_CALL_START` / `TOOL_CALL_DELTA` to the UI, collect completed `ToolCall`s, and on `MESSAGE_COMPLETE` mirror usage into **both** `session._total_usage` (for the UI gauge) and `context_manager.set_latest_usage/add_usage` (so the *next* turn's compaction check has fresh numbers).
+5. **Save History**: Record the assistant message (with any tool calls). If there was text, record it in the `loop_detector` as a `response` action.
+6. **Exit Check**: If no tool calls were requested, run a final `prune_tool_outputs()` and break.
+7. **Tool Execution**: For each call: record a `tool_call` action in the `loop_detector`, then `await session.tool_registry.invoke(name, args, cwd, approval_manager=…, hook_system=…)`. The registry runs the **approval gate**, fires **before/after tool hooks**, executes, and returns a `ToolResult`, which is stored as a `"role": "tool"` message.
+8. **Loop-break check**: `loop_detector.check_for_loop()` — if a repeat/cycle is detected, inject `create_loop_breaker_prompt(reason)` as a user message and emit a `LOOP_DETECTED` event.
+9. **Prune**: `prune_tool_outputs()` clears stale large tool outputs (protecting the most recent 40k tokens).
+10. **Recurse**: Loop back to step 1 so the LLM can inspect tool results and decide the next step.
+
+> **Interview framing**: the loop has *four* independent guardrails — a hard `max_turns` cap (runaway cost), signature-based loop detection (semantic stuck-loops), token-budget compaction (context overflow), and rolling prune (tool-output bloat) — plus two cross-cutting concerns woven into `invoke` (approval + hooks). Keeping approval/hooks inside `ToolRegistry.invoke` (not the agent loop) means sub-agents and any future caller get them for free.
 
 ### Interactive CLI Loop ([main.py](file:///d:/Projects/OpenDev/main.py))
 To allow users to carry out multi-turn conversations with the agent interactively in the terminal, the `run_interactive()` loop supports concurrent input reading and sequential command execution:
@@ -131,6 +148,8 @@ To allow users to carry out multi-turn conversations with the agent interactivel
   - Exit requests via `/exit` or `/quit` or `Ctrl+D` (EOF) terminate the session cleanly.
   - A single `Ctrl+C` interrupt cancels the currently running task, drains any queued inputs (`_drain_queue()`), and keeps the interactive session alive.
   - If no task is active, a single `Ctrl+C` arms the exit notice, and a second `Ctrl+C` exits immediately.
+- **Slash-command router (`_handle_command`)**: any submitted line starting with `/` is routed to a local handler *before* it becomes an agent message. Covers `/help /tools /mcp /clear /compact /context /stats /model /approval /config` and the persistence commands `/save /sessions /resume /checkpoint /checkpoints /restore`. Returns `True` when it handled the line so the REPL `continue`s.
+- **Interactive approval prompt**: because the reader thread already owns the keyboard, approval can't use a blocking `input()`. Instead the async confirmation callback (`CLI._confirm`) renders the approval panel and `await`s an `asyncio.Future`; the input loop, seeing a pending `_approval_future`, routes the next keystroke line (`a`/`d`) to `_resolve_approval()` instead of enqueuing it as a message. In non-TTY/one-shot mode it falls back to a blocking prompt.
 
 ---
 
@@ -213,7 +232,8 @@ Instead of each write/edit tool implementing ad-hoc and redundant unified diff r
 
 ### 1. Agentic Iteration Limits (Loop Guardrails)
 Since agents run in a `while True:` loop executing tools and feeding responses back to the LLM, they are susceptible to "infinite loop traps" if the model hallucinates arguments, attempts recursive self-correction, or falls into a validation cycle.
-- **Solution**: Define a static `MAX_ITERATIONS = 25` limit inside `Agent`. Track the iteration count and yield an `agent_error` if it is exceeded, preventing runaway execution cost and API rate limit exhaustion.
+- **Hard cap**: The loop tracks an iteration count and yields an `agent_error` once it exceeds `config.max_turns` (default **50** for the main agent; sub-agents default to 20/lower). This is a blunt ceiling that prevents runaway cost and rate-limit exhaustion.
+- **Soft guardrail**: Complementing the hard cap, the `LoopDetector` (§13) catches *semantic* stuck-loops (the same tool call repeated, or a short A/B cycle) much earlier and nudges the model to change approach rather than killing the run. The two are independent: one bounds total work, the other detects non-progress.
 
 ### 2. Usage Aggregation across Multiple Completion Turns
 Each agent cycle query to the LLM (e.g., tool requests, followed by the final text summary) counts as a distinct completion query with its own token usage payload. To calculate the *actual* total cost of the agent request, usage must be aggregated over all loops.
@@ -374,7 +394,7 @@ The Text User Interface (TUI) includes visual and structural support for sub-age
 OpenDev supports automatic discovery and loading of custom Python tools dynamically from project and global directories, allowing developers to extend the agent's capabilities without modifying the core codebase.
 
 ### Core Implementation ([discovery.py](file:///d:/Projects/OpenDev/tools/discovery.py))
-- **`ToolDiscoveryManager`**: Instantiated during session startup (`Session.__init__`), it discovers and loads Python files containing subclasses of `Tool`.
+- **`ToolDiscoveryManager`**: Constructed in `Session.__init__`, but its `discovery_all()` scan runs later in the async `Session.initialize()` (the two-phase init — see §13) so it lands *after* MCP tools are registered and *before* the system prompt is assembled. It discovers and loads Python files containing subclasses of `Tool`.
 - **Search Directories**: The discovery manager scans two locations:
   1. **Project-Local**: `<cwd>/.opendev/tools/*.py`
   2. **Global**: `<user_config_dir>/tools/*.py` (e.g. `%APPDATA%/opendev/tools/` on Windows).
@@ -385,3 +405,226 @@ OpenDev supports automatic discovery and loading of custom Python tools dynamica
   - Once imported, the discovery manager inspects the module elements using `inspect.isclass()`.
   - Any subclass of `Tool` (excluding the base `Tool` itself) is instantiated with the active configuration and registered into the `ToolRegistry`.
 - **Fault Tolerance**: Tool discovery handles errors gracefully. If a custom tool file is corrupted or raises an exception during import, a warning is logged with detailed tracebacks (`logger.warning(..., exc_info=True)`), and the manager continues loading the remaining tools.
+
+---
+
+## 12. Model Context Protocol (MCP) Integration
+
+OpenDev supports the Model Context Protocol (MCP), enabling dynamic connection to local processes or remote servers that expose tools, resources, and prompts under a standardized protocol.
+
+### Core Implementation ([mcp_manager.py](file:///d:/Projects/OpenDev/tools/mcp/mcp_manager.py))
+- **`MCPManager`**: Manages the lifecycles of all configured MCP server clients. It reads the `mcp_servers` configuration from the system settings and initializes connections.
+- **`MCPClient` ([client.py](file:///d:/Projects/OpenDev/tools/mcp/client.py))**: Handles low-level transport using the `fastmcp` client package:
+  - **Stdio Transport**: Spawns local processes with custom process arguments (`args`), environment variables (`env`), and working directories (`cwd`).
+  - **SSE Transport**: Connects to remote servers over HTTP/SSE via URLs.
+  - Implements `connect()`, `disconnect()`, and `call_tool()` methods, and parses dynamic tool outputs safely.
+- **`MCPTool` ([mcp_tool.py](file:///d:/Projects/OpenDev/tools/mcp/mcp_tool.py))**: An adapter class inheriting from the base `Tool`. It dynamically translates the MCP tool's `input_schema` into standard tool JSON schemas, and redirects execution requests to the server client's `call_tool()`.
+
+### Concurrent Initialization & Fault Isolation
+To keep start times short and connections resilient, MCP manager features:
+- **Concurrent Connections**: Establishing connections to all enabled MCP servers in parallel using `asyncio.gather`.
+- **Startup Timeouts**: Enforces timeouts using `asyncio.wait_for` so that a hanging handshake does not block the agent's startup.
+- **Fault Tolerance**: Connection errors on a single server do not crash the agent's initialization. The manager logs a warning and proceeds to register tools from any successfully connected servers.
+
+### Tool Namespacing & Registration
+When a connection is successfully established, the server's tools are dynamically registered into the `ToolRegistry` (`register_mcp_tool`). To prevent naming collisions between different MCP servers or built-in tools, every registered MCP tool is namespaced using the pattern:
+```text
+{server_name}__{tool_name}
+```
+
+### TUI Integration ([tui.py](file:///d:/Projects/OpenDev/ui/tui.py))
+- **Startup Connection Badge**: Renders a status light and connection count (e.g. `● mcp · 2/2 server(s) connected`) in the main UI console during start.
+- **Inspector Command (`/mcp`)**: Opens a panel displaying a detailed breakdown of configured servers, showing their connection statuses (connected/connecting/error/disconnected) and registered tool counts.
+
+---
+
+## 13. Context, Safety, Persistence & Hooks
+
+These subsystems were ported from an upstream reference agent and adapted to OpenDev's
+architecture. Two adaptation points recur and are worth remembering for interview:
+1. **Two-phase `Session` init.** `Session.__init__` is synchronous and builds every manager
+   (client, registry, discovery, MCP, compactor, loop detector, approval, hooks) but leaves
+   `context_manager = None`. The async `Session.initialize()` then (a) connects MCP + registers
+   its tools, (b) runs tool discovery, and only then (c) builds the `ContextManager`. **Why:**
+   the system prompt is a one-time snapshot that must list *all* tools (built-in + MCP +
+   discovered), so it can't be built until async work finishes. `Agent` is an
+   `async with` context manager whose `__aenter__` calls `initialize()` and `__aexit__` closes
+   the client + shuts MCP down.
+2. **Cross-cutting concerns live in `ToolRegistry.invoke`, not the agent loop.** Approval and
+   hooks are optional keyword args (`approval_manager=None`, `hook_system=None`), so the change
+   is backward-compatible and every caller — including sub-agents — inherits them for free.
+
+### 13.1 Context Management — Compaction & Pruning ([context/](file:///d:/Projects/OpenDev/context))
+
+**The problem.** A long agentic run accumulates huge tool outputs and eventually overflows the
+model's context window. Two orthogonal pressures: *total* size (needs summarization) and
+*stale bulk* (old tool dumps nobody needs anymore).
+
+**Compaction (whole-history summarize).**
+- `ContextManager` stores the latest `TokenUsage`; `needs_compression()` returns true when
+  `latest_usage.total_tokens > context_window * 0.8`. It reads *reported* usage (from the API),
+  not a re-count, so it reflects the real prompt size including the system prompt and tools.
+- When triggered (top of a turn, before the query), `ChatCompactor.compress()` formats the
+  transcript (truncating individual tool outputs to ~2k chars so the summarizer itself doesn't
+  overflow), sends it with `get_compression_prompt()` as a **non-streaming** call, and returns
+  `(summary, usage)`.
+- `replace_with_summary(summary)` wipes `_messages` and injects a 3-message restoration stub:
+  a `user` message with the structured summary under a "COMPLETED ACTIONS — DO NOT REPEAT"
+  header, an `assistant` acknowledgement, and a `user` "continue" nudge. This preserves the
+  user/assistant alternation the API expects while collapsing thousands of tokens to a few.
+
+**Pruning (targeted, non-LLM).**
+- `prune_tool_outputs()` walks messages newest-first, keeps the most recent
+  `PRUNE_PROTECT_TOKENS = 40_000` of tool output intact, and only prunes older tool messages if
+  the reclaimable amount exceeds `PRUNE_MINIMUM_TOKENS = 20_000`. Pruned messages have their
+  content replaced with `"[Old tool result content cleared]"` and a `pruned_at` timestamp (so a
+  second pass stops at the already-pruned boundary). Runs after every tool-using turn.
+- **Compaction vs. pruning**: compaction is an LLM round-trip that rewrites *everything* when the
+  window is nearly full; pruning is free and continuous, dropping only *old, large tool outputs*
+  while keeping the reasoning/text intact. They compose.
+
+### 13.2 Loop Detection ([context/loop_detector.py](file:///d:/Projects/OpenDev/context/loop_detector.py))
+- Keeps a bounded `deque(maxlen=20)` of **action signatures**. A `tool_call` signature is
+  `tool_name` + sorted `k=v` args; a `response` signature is the text. Sorting args makes the
+  signature order-independent.
+- `check_for_loop()` flags two patterns: **exact repeat** (the last 3 signatures identical) or a
+  short **cycle** (the last `2*n` signatures form an A…A repetition for cycle length ≤ 3).
+- On a hit, the agent injects `create_loop_breaker_prompt(reason)` as a user message — a *nudge*,
+  not a hard stop — and emits a `LOOP_DETECTED` event. Cleared by `/clear`.
+
+### 13.3 Approval System ([safety/approval.py](file:///d:/Projects/OpenDev/safety/approval.py))
+- `ApprovalManager.check_approval(ctx)` returns `APPROVED / REJECTED / NEEDS_CONFIRMATION`.
+  Logic: non-mutating → approve; `yolo` → approve everything; **dangerous command → reject**
+  (reuses `safety.commands`); safe command → approve; unknown command → ask; write **inside**
+  cwd → approve; write **outside** cwd → ask. Policy (`config.approval_policy`) tunes the
+  command branch: `auto`/`auto-edit`/`on-failure` auto-approve commands, `never` rejects
+  anything not explicitly safe.
+- `ToolRegistry.invoke` builds the `ApprovalContext` (extracts `command` for `shell`,
+  `path`/`file_path` for writes), calls `check_approval`, and on `NEEDS_CONFIRMATION` asks via
+  `request_confirmation` → the async confirmation callback. `REJECTED`/denied returns an error
+  `ToolResult` the model can read and react to.
+- **Port-and-fix**: the reference dropped a command's `NEEDS_CONFIRMATION` and silently
+  auto-approved unknown commands; OpenDev tracks a `needs_confirmation` flag so it can't be lost.
+  Also fixed the reference's `ApprovalPolicy.AUTO_EDIT = "auto-edut"` typo.
+- **Approval ≠ hooks.** Approval is the *enforcement* seam (can block); hooks are the
+  *observation* seam (can't). This split is deliberate.
+
+### 13.4 Session & Checkpoint Persistence ([agent/persistence.py](file:///d:/Projects/OpenDev/agent/persistence.py))
+- `SessionSnapshot` (dataclass, `to_dict`/`from_dict`) captures `session_id`, timestamps,
+  `turn_count`, `messages`, and `total_usage`. `PersistenceManager` writes JSON under the
+  platform data dir: `sessions/<id>.json` and `checkpoints/<id>_<timestamp>[_name].json`
+  (best-effort `0o600`/`0o700` perms — a no-op on Windows).
+- The conversation is snapshotted with `ContextManager.export_messages()` (all messages **except**
+  the system prompt) and rebuilt with `import_messages()` (reconstructs `MessageItem`s and
+  recomputes token counts). The system prompt is regenerated fresh on the new session.
+- Resume/restore constructs a **new** `Session`, `await initialize()`s it, re-attaches the
+  approval callback, imports the messages, restores ids/usage, then swaps `agent.session` and
+  tears down the old session's client + MCP.
+- **Sessions vs. checkpoints**: same snapshot format; sessions are keyed by session id (one file,
+  overwritten), checkpoints are timestamp-suffixed (many, immutable). **Conversation state only**
+  — restoring does *not* revert file edits (no git/fs snapshot). Fixed the reference's undefined
+  `checkpoint_id` bug and added the missing `/checkpoints` list command.
+
+### 13.5 Hooks ([hooks/hook_system.py](file:///d:/Projects/OpenDev/hooks/hook_system.py))
+- Five triggers — `before_agent`, `after_agent`, `before_tool`, `after_tool`, `on_error` — run
+  matching hooks as subprocesses (`asyncio.create_subprocess_shell`, with `asyncio.wait_for`
+  timeout). Context is passed via env: `AI_AGENT_TRIGGER`, `AI_AGENT_CWD`, `AI_AGENT_TOOL_NAME`,
+  `AI_AGENT_TOOL_PARAMS` (JSON), `AI_AGENT_TOOL_RESULT`, `AI_AGENT_USER_MESSAGE`,
+  `AI_AGENT_RESPONSE`, `AI_AGENT_ERROR`.
+- Config: `hooks_enabled = true` + `[[hooks]]` tables (`name`, `trigger`, `command` **or** inline
+  `script`, `timeout_sec`, `enabled`). Parsed through the same `Config(**toml)` path as
+  `mcp_servers`.
+- Wiring: `Agent.run` fires before/after-agent and on_error; `ToolRegistry.invoke` fires
+  before/after-tool. `HookSystem` early-returns when no hook matches a trigger (zero overhead
+  when unused).
+- **Fire-and-forget**: hooks observe and react (format-on-write, run tests after a turn, audit
+  logging, notifications, pre-mutation backups) but **cannot veto** a tool — that's approval's job.
+- **Windows adaptation**: `start_new_session`/`os.killpg` are guarded behind
+  `sys.platform != "win32"`; inline scripts are written as `.cmd` on Windows, `.sh` (with a
+  shebang, `chmod 755`) elsewhere; `tool_result` is read via `result.output or result.error`
+  (OpenDev has no `to_model_output`).
+
+### 13.6 TUI Slash Commands ([main.py](file:///d:/Projects/OpenDev/main.py) `_handle_command`)
+- Router handles `/help /tools /mcp /clear /compact /context /stats /model /approval /config`
+  and persistence commands `/save /sessions /resume /checkpoint /checkpoints /restore`. `/help`
+  lists only wired commands; `SLASH_HINTS` shows a short subset in the footer as a reminder.
+- Renderers (`show_help`, `show_tools`, `show_stats`, `show_saved`, `show_mcp_servers`,
+  `show_approval`, `show_compaction`, `show_loop`) all emit either into the Live transcript
+  (`_add` + `_refresh`) when a TTY, or `console.print` otherwise, so commands work in pipes too.
+
+---
+
+## 14. Testing Strategy
+
+There is no `pytest` dependency; tests are **self-contained assertion scripts** under `test/`,
+each of which resolves the repo root from `__file__`, `chdir`s there, prints `PASS`/`FAIL`
+lines and a summary, and exits non-zero on any failure. `python test/run_all.py` runs all 15
+suites (**~273 checks**).
+
+| Area | Suite | Notes |
+|---|---|---|
+| Command safety | `test_safety.py` | dangerous/safe/neutral classification |
+| Paths & text | `test_utils.py` | resolve_path, is_binary_file, count/truncate |
+| Event schema | `test_client.py` | `TokenUsage.__add__`, arg parsing, `StreamEvent` |
+| Config | `test_config.py` | validators, merge, layered `load_config`, `validate()` |
+| Context | `test_context.py` | message accumulation, OpenAI-shaped `get_messages` |
+| Registry | `test_registry.py` | register/filter/validate/dispatch |
+| Built-in tools | `test_tools.py` | each tool's `execute()` against a temp dir |
+| Subagents | `test_subagents.py` | frontmatter parse, project-overrides-global, defaults |
+| Discovery | `test_discovery.py` | real tool, skip/broken/collision cases |
+| Compaction/loop | `test_phase1.py` | thresholds, prune, summary collapse, cycle detection |
+| Approval | `test_phase2.py` | decision logic (all policies) + `invoke` gate |
+| Commands/approval UI | `test_phase2_ui.py` | router + approval future (allow/deny) |
+| Persistence | `test_phase3.py` | export/import + full `/save`→`/resume` |
+| Hooks | `test_phase4.py` | five triggers, env vars, scripts, enable/disable |
+| MCP (integration) | `test_mcp.py` | dummy stdio server: connect→register→invoke→shutdown |
+
+**Techniques worth citing**: fake `LLMClient` (an async generator yielding a canned
+`MESSAGE_COMPLETE`) to test compaction without the network; monkeypatching `get_data_dir` /
+`get_config_dir` to redirect persistence, memory, and global-agent lookups to temp dirs; a real
+in-process `fastmcp` server (`test/mcp_dummy_server.py`) for the MCP round-trip; and forcing
+`token_count` on messages to make pruning-threshold tests deterministic without huge inputs.
+
+---
+
+## 15. Interview Cheat-Sheet — Key Design Decisions & Likely Questions
+
+**One-liners you should be able to defend:**
+- *Unified streaming contract* — `chat_completion` always returns `AsyncGenerator[StreamEvent]`
+  so callers never branch on `stream`. New output kinds become new `EventType`s, not new return
+  types.
+- *Two event vocabularies* — low-level `StreamEvent` (client↔session) vs. high-level `AgentEvent`
+  (agent↔UI). The UI never sees provider JSON.
+- *Retry with stream continuation* — on a mid-stream failure, append the partial assistant text
+  and resume, rather than restarting (which would duplicate output).
+- *Two-phase `Session` init* — sync `__init__` + async `initialize()` because the system prompt
+  must enumerate MCP + discovered tools that only exist after async setup.
+- *Cross-cutting concerns in `invoke`* — approval + hooks are optional kwargs on
+  `ToolRegistry.invoke`, so they're backward-compatible and sub-agents inherit them.
+- *Four loop guardrails* — `max_turns` (hard cap), `LoopDetector` (semantic non-progress),
+  compaction (context overflow), pruning (tool-output bloat).
+- *Approval vs. hooks* — approval *enforces* (can block); hooks *observe* (can't).
+- *Sub-agent = a Tool* — recursion via `SubAgent(Tool)` spawning a child `Agent` with its own
+  `allowed_tools`/`max_turns`/timeout and an isolated context.
+- *MCP tool namespacing* — `server__tool` to avoid collisions; discovery uses hash-suffixed
+  module names for the same reason.
+
+**Likely questions & short answers:**
+- *How do you stop the agent looping forever?* Four layers (above); the hard `max_turns` cap
+  guarantees termination even if detection misses.
+- *What happens when context fills up?* `needs_compression()` at 80% → LLM summary replaces
+  history; independently, `prune_tool_outputs()` clears old tool dumps each turn.
+- *How does approval interact with the non-blocking TUI?* Async callback + `asyncio.Future`
+  resolved by the input loop, since the reader thread owns the keyboard (can't call `input()`).
+- *Can a user extend the agent without touching core code?* Yes — three seams: custom tools
+  (`.opendev/tools/*.py`), custom sub-agents (`.opendev/agents/*.md`), MCP servers, and hooks.
+- *What does a checkpoint restore — and not?* Conversation state (messages/usage/turns); **not**
+  files on disk. Undo of edits would need a git/fs snapshot (out of scope).
+- *Why regex (not substring) for dangerous commands?* To resist evasion via flag reordering /
+  extra whitespace (e.g. `rm  -fr  /`); patterns are precompiled and also matched against a
+  whitespace-stripped variant for fork bombs.
+
+**Known limitations (be honest about scope):**
+- Hooks can't veto a call; the approval panel shows the path but not yet a full edit **diff**;
+  checkpoints don't snapshot the filesystem; `llm_client` retry/streaming has no mocked unit test
+  (only the higher layers are covered); the "Feedback loop" FeatureList item is not implemented.
