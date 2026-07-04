@@ -10,7 +10,15 @@ def run_demo() -> None:
     from tools.base import FileDiff
 
     tui = TUI(console=console)
-    tui.set_status(model="openrouter/free", session_id="a1b2c3", ctx_total=64000)
+    tui.set_status(
+        model="openrouter/free",
+        session_id="a1b2c3",
+        ctx_total=64000,
+        cwd=str(Path.cwd()),
+        approval="on-request",
+        temperature=0.7,
+        max_turns=50,
+    )
     tui._ctx_used = 41000
 
     tui._add(tui._user_block("refactor the retry logic and add tests"))

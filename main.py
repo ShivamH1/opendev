@@ -202,6 +202,9 @@ class CLI:
             session_id=getattr(session, "session_id", "") if session else "",
             ctx_total=self.config.context_window,
             cwd=str(getattr(self.config, "cwd", "") or Path.cwd()),
+            approval=self.config.approval_policy.value,
+            temperature=self.config.temperature,
+            max_turns=self.config.max_turns,
         )
         # Reflect real MCP connectivity in the header badge (and a startup note).
         servers = self._mcp_servers()
@@ -397,6 +400,7 @@ class CLI:
         self.config.approval_policy = policy
         if session:
             session.approval_manager.approval_policy = policy
+        self.tui.set_status(approval=policy.value)
         self.tui.set_notice(f"approval policy: {policy.value}")
 
     async def _force_compact(self, session) -> None:
