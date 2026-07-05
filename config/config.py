@@ -1,7 +1,42 @@
+from __future__ import annotations
+from enum import Enum
 from typing import Any
 from pathlib import Path
 from pydantic import BaseModel, Field
+from pydantic import model_validator
 import os
+
+
+class ApprovalPolicy(str, Enum):
+    ON_REQUEST = "on-request"
+    ON_FAILURE = "on-failure"
+    AUTO = "auto"
+    AUTO_EDIT = "auto-edit"
+    NEVER = "never"
+    YOLO = "yolo"
+
+
+class HookTrigger(str, Enum):
+    BEFORE_AGENT = "before_agent"
+    AFTER_AGENT = "after_agent"
+    BEFORE_TOOL = "before_tool"
+    AFTER_TOOL = "after_tool"
+    ON_ERROR = "on_error"
+
+
+class HookConfig(BaseModel):
+    name: str
+    trigger: HookTrigger
+    command: str | None = None  # e.g. "python3 scripts/lint.py"
+    script: str | None = None  # inline shell script body
+    timeout_sec: float = 30
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_hook(self) -> HookConfig:
+        if not self.command and not self.script:
+            raise ValueError("Hook must have either 'command' or 'script'")
+        return self
 
 
 class ModelConfig(BaseModel):
@@ -26,13 +61,43 @@ class ShellEnvironmentPolicy(BaseModel):
     set_vars: dict[str, str] = Field(default_factory=dict)
 
 
+class MCPServerConfig(BaseModel):
+    enabled: bool
+    startup_time: float = 10
+
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: Path | None = None
+
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_transport(self) -> MCPServerConfig:
+        has_command = self.command is not None
+        has_url = self.url is not None
+
+        if not has_command and not has_url:
+            raise ValueError(
+                "MCP server must have either a command (stdio) or a URL (https/sse)"
+            )
+
+        if has_command and has_url:
+            raise ValueError("MCP Server cannot have both a command and a URL")
+
+        return self
+
+
 class Config(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     cwd: Path = Field(default_factory=Path.cwd)
     shell_environment: ShellEnvironmentPolicy = Field(
         default_factory=ShellEnvironmentPolicy
     )
-
+    mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    approval_policy: ApprovalPolicy = Field(default=ApprovalPolicy.ON_REQUEST)
+    hooks_enabled: bool = False
+    hooks: list[HookConfig] = Field(default_factory=list)
     max_turns: int = Field(default=50, gt=0)
     max_tool_output: int = Field(default=50_000, gt=0)
     allowed_tools: list[str] | None = Field(

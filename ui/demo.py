@@ -10,7 +10,15 @@ def run_demo() -> None:
     from tools.base import FileDiff
 
     tui = TUI(console=console)
-    tui.set_status(model="openrouter/free", session_id="a1b2c3", ctx_total=64000)
+    tui.set_status(
+        model="openrouter/free",
+        session_id="a1b2c3",
+        ctx_total=64000,
+        cwd=str(Path.cwd()),
+        approval="on-request",
+        temperature=0.7,
+        max_turns=50,
+    )
     tui._ctx_used = 41000
 
     tui._add(tui._user_block("refactor the retry logic and add tests"))
@@ -49,7 +57,14 @@ def run_demo() -> None:
     tui.show_subagent("test-writer")
     tui.show_compaction("context compacted · pruned 12 old tool outputs, ~8k reclaimed")
     tui.show_loop("repeated tool call detected — pausing to re-plan")
-    tui.show_mcp_badge(2)
+    tui.set_mcp(2, 2)
+    tui.show_mcp_badge(2, 2)
+    tui.show_mcp_servers(
+        [
+            {"name": "filesystem", "status": "connected", "tools": 8},
+            {"name": "github", "status": "error", "tools": 0},
+        ]
+    )
     tui.show_approval(
         "client/llm_client.py",
         ["+def retry_with_backoff(self, attempt):", "-def retry(self):"],

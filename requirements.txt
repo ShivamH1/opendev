@@ -9,3 +9,4 @@ tomli
 httpx
 ddgs
 readchar
+fastmcp>=3.4,<4

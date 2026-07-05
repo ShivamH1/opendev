@@ -38,7 +38,22 @@ DANGEROUS_PATTERNS: list[str] = [
     r"\bformat\s+[a-z]:",
 ]
 
+# Read-only / obviously-safe commands that can be auto-approved without asking.
+SAFE_PATTERNS: list[str] = [
+    r"^(ls|dir|pwd|cd|echo|cat|head|tail|less|more|wc)(\s|$)",
+    r"^(find|locate|which|whereis|file|stat)(\s|$)",
+    r"^git\s+(status|log|diff|show|branch|remote|tag)(\s|$)",
+    r"^(npm|yarn|pnpm)\s+(list|ls|outdated)(\s|$)",
+    r"^pip\s+(list|show|freeze)(\s|$)",
+    r"^cargo\s+(tree|search)(\s|$)",
+    r"^(grep|awk|sed|cut|sort|uniq|tr|diff|comm)(\s|$)",
+    r"^(date|cal|uptime|whoami|id|groups|hostname|uname)(\s|$)",
+    r"^(env|printenv|set)$",
+    r"^(ps|top|htop|pgrep)(\s|$)",
+]
+
 _COMPILED = [re.compile(p, re.IGNORECASE) for p in DANGEROUS_PATTERNS]
+_COMPILED_SAFE = [re.compile(p, re.IGNORECASE) for p in SAFE_PATTERNS]
 
 
 def find_dangerous_pattern(command: str) -> str | None:
@@ -53,3 +68,8 @@ def find_dangerous_pattern(command: str) -> str | None:
 
 def is_dangerous_command(command: str) -> bool:
     return find_dangerous_pattern(command) is not None
+
+
+def is_safe_command(command: str) -> bool:
+    """Return True if the command matches a known read-only/safe pattern."""
+    return any(regex.search(command) for regex in _COMPILED_SAFE)
