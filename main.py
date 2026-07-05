@@ -26,6 +26,7 @@ class CLI:
         self._prev_sigint = None
         self._msg_queue: asyncio.Queue = asyncio.Queue()
         self._approval_future: asyncio.Future | None = None
+        self._model_options: list[str] | None = None  # pending /model picker
         self._pm = None  # lazily-created PersistenceManager
 
     async def run_single(self, message: str) -> str | None:
@@ -101,6 +102,9 @@ class CLI:
                 interrupt_armed = False
                 self.tui.clear_notice()
                 line = payload.strip()
+                # A pending /model picker consumes the next submitted line.
+                if self._model_options is not None and self._handle_model_pick(line):
+                    continue
                 if not line:
                     continue
                 if line in ("/exit", "/quit"):
@@ -152,6 +156,8 @@ class CLI:
         """Sequential REPL for non-TTY input (pipes/CI) — no concurrent reader."""
         while True:
             user_input = await self.tui.read_input()
+            if self._model_options is not None and self._handle_model_pick(user_input):
+                continue
             if not user_input:
                 continue
             if user_input in ("/exit", "/quit"):
@@ -247,7 +253,10 @@ class CLI:
             self.tui.show_approval(label, diff)
             self.tui.set_notice("approve?  a = allow · d = deny")
             try:
-                return await self._approval_future
+                allowed = await self._approval_future
+                # Rewrite the card so the chosen action stays highlighted.
+                self.tui.resolve_approval(allowed)
+                return allowed
             finally:
                 self._approval_future = None
                 self.tui.clear_notice()
@@ -285,6 +294,7 @@ class CLI:
             if session:
                 session.context_manager.clear()
                 session.loop_detector.clear()
+            self.tui.clear_transcript()  # back to the splash
             self.tui.set_notice("conversation cleared")
         elif cmd == "/stats":
             self.tui.show_stats(
@@ -293,27 +303,34 @@ class CLI:
             )
         elif cmd == "/context":
             n = session.context_manager.message_count if session else 0
-            self.tui.set_notice(f"{n} messages in context")
+            self.tui.show_system(f"context · {n} message(s) in history")
         elif cmd == "/model":
             if arg:
                 self.config.model_name = arg
                 self.tui.set_status(model=arg)
-                self.tui.set_notice(f"model set to {arg}")
+                self.tui.show_system(f"model set to {arg}")
             else:
-                self.tui.set_notice(f"model: {self.config.model_name}")
+                self._model_options = self._model_choices()
+                self.tui.show_model_picker(self._model_options, self.config.model_name)
+                self.tui.set_notice("type a number to select a model")
         elif cmd == "/approval":
             self._set_approval(arg, session)
         elif cmd == "/config":
-            self.tui.set_notice(
-                f"model={self.config.model_name} · approval="
-                f"{self.config.approval_policy.value} · max_turns={self.config.max_turns}"
+            self.tui.show_config(
+                [
+                    ("MODEL_ID", self.config.model_name),
+                    ("TEMPERATURE", f"{self.config.temperature:g}"),
+                    ("CONTEXT_WINDOW", f"{self.config.context_window:,} TOKENS"),
+                    ("MAX_TURNS", str(self.config.max_turns)),
+                    ("SAFETY_POLICY", self.config.approval_policy.value.upper()),
+                ]
             )
         elif cmd == "/compact":
             await self._force_compact(session)
         elif cmd == "/save":
             if session:
                 self._persistence().save_session(self._snapshot(session))
-                self.tui.set_notice(f"session saved: {session.session_id}")
+                self.tui.show_system(f"session saved · {session.session_id}")
         elif cmd == "/sessions":
             self.tui.show_saved(self._persistence().list_sessions(), "saved sessions")
         elif cmd == "/resume":
@@ -323,14 +340,52 @@ class CLI:
                 cid = self._persistence().save_checkpoint(
                     self._snapshot(session), arg or None
                 )
-                self.tui.set_notice(f"checkpoint created: {cid}")
+                self.tui.show_system(f"checkpoint created · {cid}")
         elif cmd == "/checkpoints":
             self.tui.show_saved(self._persistence().list_checkpoints(), "checkpoints")
         elif cmd == "/restore":
             await self._restore(arg, kind="checkpoint")
         else:
-            self.tui.set_notice(f"unknown command: {cmd}")
+            self.tui.show_system(f"unknown command: {cmd} · try /help")
         return True
+
+    # ── model picker ────────────────────────────────────────────────────────
+    _MODEL_CHOICES = [
+        "anthropic/claude-sonnet-4.5",
+        "anthropic/claude-opus-4.1",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "google/gemini-2.5-pro",
+        "google/gemini-2.5-flash",
+        "qwen/qwen3-coder",
+        "deepseek/deepseek-chat-v3.1",
+        "moonshotai/kimi-k2",
+        "mistralai/mistral-large",
+    ]
+
+    def _model_choices(self) -> list[str]:
+        choices = list(self._MODEL_CHOICES)
+        current = self.config.model_name
+        if current and current not in choices:
+            choices.insert(0, current)
+        return choices
+
+    def _handle_model_pick(self, line: str) -> bool:
+        """Resolve a pending /model picker. Returns True if the line was
+        consumed; a non-numeric line cancels the picker and is processed
+        normally by the caller."""
+        options, self._model_options = self._model_options, None
+        self.tui.clear_notice()
+        if line.isdigit() and 1 <= int(line) <= len(options):
+            name = options[int(line) - 1]
+            self.config.model_name = name
+            self.tui.set_status(model=name)
+            self.tui.show_system(f"model set to {name}")
+            return True
+        if not line:
+            self.tui.show_system("model selection cancelled")
+            return True
+        return False
 
     # ── persistence ─────────────────────────────────────────────────────────
     def _persistence(self):
@@ -355,15 +410,15 @@ class CLI:
     async def _restore(self, arg: str, kind: str) -> None:
         verb = "resume" if kind == "session" else "restore"
         if not arg:
-            self.tui.set_notice(f"usage: /{verb} <id>")
+            self.tui.show_system(f"usage: /{verb} <id>")
             return
         pm = self._persistence()
         snap = pm.load_session(arg) if kind == "session" else pm.load_checkpoint(arg)
         if snap is None:
-            self.tui.set_notice(f"{kind} not found: {arg}")
+            self.tui.show_system(f"{kind} not found: {arg}")
             return
         await self._rebuild_session(snap)
-        self.tui.set_notice(
+        self.tui.show_system(
             f"restored {kind}: {arg} · {snap.turn_count} turns "
             f"({snap.session_id})"
         )
@@ -395,27 +450,31 @@ class CLI:
             policy = ApprovalPolicy(arg)
         except ValueError:
             valid = ", ".join(p.value for p in ApprovalPolicy)
-            self.tui.set_notice(f"invalid approval mode. options: {valid}")
+            self.tui.show_system(f"invalid approval mode · options: {valid}")
             return
         self.config.approval_policy = policy
         if session:
             session.approval_manager.approval_policy = policy
         self.tui.set_status(approval=policy.value)
-        self.tui.set_notice(f"approval policy: {policy.value}")
+        self.tui.show_system(f"approval policy set to {policy.value}")
 
     async def _force_compact(self, session) -> None:
         if not session:
             return
         cm = session.context_manager
-        summary, usage = await session.chat_compactor.compress(cm)
+        self.tui.begin_activity("COMPACTING CONTEXT")
+        try:
+            summary, usage = await session.chat_compactor.compress(cm)
+        finally:
+            self.tui.end_activity()
         if summary:
             cm.replace_with_summary(summary)
             if usage:
                 cm.set_latest_usage(usage)
                 cm.add_usage(usage)
-            self.tui.show_compaction("context compacted on request")
+            self.tui.show_compaction("context compacted on request", summary)
         else:
-            self.tui.set_notice("nothing to compact yet")
+            self.tui.show_system("nothing to compact yet")
 
     async def _process_message(self, message: str) -> str | None:
         if not self.agent:

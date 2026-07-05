@@ -76,6 +76,17 @@ AGENT_THEME = Theme(
         "yellow2": PALETTE["yellow2"],
         "magenta": PALETTE["magenta"],
         "magenta2": PALETTE["magenta2"],
+        # Bold variants — compound strings like "bold mint" bypass theme lookup
+        # (Rich parses them as raw colors), so register them explicitly.
+        "bold ink": f"bold {PALETTE['ink']}",
+        "bold cyan": f"bold {PALETTE['cyan']}",
+        "bold cyan2": f"bold {PALETTE['cyan2']}",
+        "bold mint": f"bold {PALETTE['mint']}",
+        "bold yellow": f"bold {PALETTE['yellow']}",
+        "bold yellow2": f"bold {PALETTE['yellow2']}",
+        "bold red": f"bold {PALETTE['red']}",
+        "bold magenta": f"bold {PALETTE['magenta']}",
+        "bold magenta2": f"bold {PALETTE['magenta2']}",
         # Tools (accent by kind)
         "tool": f"bold {PALETTE['cyan']}",
         "tool.read": PALETTE["cyan2"],
@@ -157,6 +168,10 @@ _LOGO = [
     " ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝╚═════╝ ╚══════╝  ╚═══╝  ",
 ]
 
+# Cap stored tool output so a huge read can't bloat the transcript state.
+_MAX_BODY_CHARS = 8000
+_MAX_BODY_LINES = 20
+
 _console: Console | None = None
 
 
@@ -190,6 +205,43 @@ def _shorten(s: str, n: int) -> str:
 def _tag(state: str) -> Text:
     label, style = _TAGS[state]
     return Text(label, style=style)
+
+
+def _fmt_duration(seconds: float) -> str:
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    if seconds < 90:
+        return f"{int(seconds)}s"
+    return f"{int(seconds) // 60}m{int(seconds) % 60:02d}s"
+
+
+# ── assistant gutter ─────────────────────────────────────────────────────────
+class _GutterBlock:
+    """A labelled block with a colored gutter bar down its left edge, so the
+    model's prose is unmistakably distinct from user input and tool chatter."""
+
+    def __init__(
+        self,
+        inner: RenderableType,
+        style: str = "cyan2",
+        title: str = "◆ OPENDEV",
+    ):
+        self.inner = inner
+        self.style = style
+        self.title = title
+
+    def __rich_console__(self, console: Console, options):
+        width = options.max_width or console.width
+        opts = options.update(width=max(10, width - 2))
+        gutter_style = console.get_style(self.style)
+        if self.title:
+            yield Segment("▎ ", gutter_style)
+            yield Segment(self.title, console.get_style("bold cyan2"))
+            yield Segment.line()
+        for line in console.render_lines(self.inner, opts, pad=False):
+            yield Segment("▎ ", gutter_style)
+            yield from line
+            yield Segment.line()
 
 
 # ── scrolling body ───────────────────────────────────────────────────────────
@@ -249,13 +301,19 @@ class TUI:
         self._assistant: Text | None = None
         self._running: dict[str, int] = {}  # call_id -> block index
         self._running_calls: dict[str, Any] = {}  # call_id -> tool_call (for interrupt)
+        self._tool_started: dict[str, float] = {}  # call_id -> start monotonic
 
-        # Subagent activity (expandable with ^o).
-        self._subagents: dict[str, int] = {}  # call_id -> block index
-        self._subagent_data: dict[str, dict] = {}  # call_id -> captured activity
-        self._subagent_order: list[str] = []  # call_ids in arrival order
-        self._expanded: set[str] = set()  # call_ids currently expanded
+        # Expandable result blocks (tools / subagents / compaction summaries).
+        # TAB cycles the selection newest→oldest, ^O toggles the selected one.
+        self._exp: dict[str, dict] = {}  # id -> captured data
+        self._exp_order: list[str] = []  # ids in arrival order
+        self._exp_idx: dict[str, int] = {}  # id -> block index
+        self._expanded: set[str] = set()  # ids currently expanded
+        self._selected: str | None = None  # id selected for inspection
+        self._compact_seq = 0
+
         self._turn_had_output = False  # to flag an empty turn (no text/tools)
+        self._approval_meta: dict | None = None  # pending approval panel state
 
         self._model = ""
         self._session_id = ""
@@ -342,6 +400,24 @@ class TUI:
         if self._notice is not None:
             self._notice = None
             self._refresh()
+
+    def clear_transcript(self) -> None:
+        """Wipe the visible conversation (used by /clear) — the splash returns."""
+        self._blocks.clear()
+        self._assistant = None
+        self._running.clear()
+        self._running_calls.clear()
+        self._tool_started.clear()
+        self._exp.clear()
+        self._exp_order.clear()
+        self._exp_idx.clear()
+        self._expanded.clear()
+        self._selected = None
+        self._approval_meta = None
+        self._turn_had_output = False
+        self._scroll_offset = 0
+        self._stop_thinking()
+        self._refresh()
 
     def start(self) -> None:
         if not self._is_tty or self._live is not None:
@@ -466,9 +542,12 @@ class TUI:
             elif key == readchar.key.CTRL_D:
                 post("eof")
                 return
+            elif key == "\t":
+                # Cycle inspection selection across expandable result blocks.
+                self._select_next()
             elif key in ("\x0f", getattr(readchar.key, "CTRL_O", "\x0f")):
-                # Expand/collapse the most recent subagent's activity.
-                self._toggle_last_subagent()
+                # Expand/collapse the selected (or most recent) result block.
+                self._toggle_selected()
             elif len(key) == 1 and key.isprintable():
                 buf.append(key)
                 self.clear_notice()  # any typing dismisses the exit hint
@@ -490,6 +569,11 @@ class TUI:
             self._assistant = None
             self._turn_had_output = False
             self._scroll_offset = 0  # follow the new turn
+            if self._selected is not None:
+                old, self._selected = self._selected, None
+                self._rebuild(old)
+            if self._blocks:
+                self._add(self._turn_divider())
             self._add(self._user_block(d.get("message", "")))
             self._start_thinking()  # waiting on the first model response
         elif t == E.TEXT_DELTA:
@@ -506,8 +590,15 @@ class TUI:
         elif t == E.TOOL_RUN_COMPLETE:
             self._finish_tool(d.get("tool_call"), d.get("result"))
             self._start_thinking()  # model is called again to decide the next step
+        elif t == E.COMPACTING:
+            self._start_thinking("COMPACTING CONTEXT")
         elif t == E.COMPACTED:
-            self.show_compaction(d.get("note", "context compacted"))
+            self._stop_thinking()
+            self.show_compaction(
+                d.get("note", "context compacted"), d.get("summary")
+            )
+            if self._busy:
+                self._start_thinking()
         elif t == E.LOOP_DETECTED:
             self.show_loop(f"loop detected — {d.get('reason', '')}")
         elif t == E.AGENT_ERROR:
@@ -550,6 +641,8 @@ class TUI:
                     c.print(f"[tag.ok][DONE][/tag.ok] [dim]{tc.name}[/dim]")
                 else:
                     c.print(f"[tag.fail][FAIL][/tag.fail] {tc.name}: {res.error}")
+        elif t == E.COMPACTING:
+            c.print("[tag.sys][SYS ][/tag.sys] [faint]compacting context…[/faint]")
         elif t == E.COMPACTED:
             c.print(f"[tag.sys][SYS ][/tag.sys] [faint]{d.get('note','context compacted')}[/faint]")
         elif t == E.LOOP_DETECTED:
@@ -576,6 +669,7 @@ class TUI:
                 )
         self._running.clear()
         self._running_calls.clear()
+        self._tool_started.clear()
 
         if self._is_tty:
             self._add(
@@ -585,8 +679,13 @@ class TUI:
         else:
             self.console.print("[tag.halt][HALT][/tag.halt] [yellow2]execution interrupted[/yellow2]")
 
-    # ── thinking indicator ──────────────────────────────────────────────────
-    def _start_thinking(self) -> None:
+    # ── thinking / activity indicator ────────────────────────────────────────
+    def _start_thinking(self, verb: str | None = None) -> None:
+        if verb is not None:
+            self._thinking = True
+            self._thinking_since = time.monotonic()
+            self._thinking_verb = verb
+            return
         if not self._thinking:
             self._thinking = True
             self._thinking_since = time.monotonic()
@@ -594,6 +693,15 @@ class TUI:
 
     def _stop_thinking(self) -> None:
         self._thinking = False
+
+    def begin_activity(self, verb: str) -> None:
+        """Public: show the animated activity line for a named operation."""
+        self._start_thinking(verb)
+        self._refresh()
+
+    def end_activity(self) -> None:
+        self._stop_thinking()
+        self._refresh()
 
     def _thinking_line(self) -> RenderableType:
         frame = _SPIN_FRAMES[(self._tick // 2) % len(_SPIN_FRAMES)]
@@ -750,12 +858,20 @@ class TUI:
         self._blocks.append(block)
         return len(self._blocks) - 1
 
+    def _turn_divider(self) -> RenderableType:
+        return Rule(
+            title=Text(time.strftime("%H:%M"), style="faint"),
+            characters="─",
+            style="border2",
+            align="right",
+        )
+
     def _append_assistant(self, content: str) -> None:
         if not content:
             return
         if self._assistant is None:
             self._assistant = Text(style="assistant")
-            self._add(self._assistant)
+            self._add(_GutterBlock(self._assistant))
         self._assistant.append(content)
 
     def _user_block(self, message: str) -> RenderableType:
@@ -768,6 +884,7 @@ class TUI:
         summary: RenderableType | None,
         *,
         status: str,
+        selected: bool = False,
     ) -> RenderableType:
         """A single compact tool line: [TAG ] NAME  primary-arg … right-summary."""
         if name.startswith("subagent_"):
@@ -786,6 +903,8 @@ class TUI:
             arg or Text(""),
             summary or Text(""),
         )
+        if selected:
+            grid.style = f"on {PALETTE['raised']}"
         return grid
 
     def _start_tool(self, tool_call) -> None:
@@ -801,6 +920,7 @@ class TUI:
         idx = self._add(row)
         self._running[tool_call.call_id] = idx
         self._running_calls[tool_call.call_id] = tool_call
+        self._tool_started[tool_call.call_id] = time.monotonic()
 
     def _finish_tool(self, tool_call, result) -> None:
         if tool_call is None or result is None:
@@ -808,70 +928,181 @@ class TUI:
         name = tool_call.name
         ok = bool(result.success)
         arg = self._primary_arg(getattr(tool_call, "arguments", None))
+        started = self._tool_started.pop(tool_call.call_id, None)
+        duration = time.monotonic() - started if started is not None else None
 
         if name.startswith("subagent_"):
-            self._finish_subagent(tool_call.call_id, arg, result)
+            self._finish_subagent(tool_call.call_id, arg, result, duration)
             return
 
         diff = getattr(result, "diff", None)
         summary = self._result_summary(name, result, diff)
-        row = self._tool_row(name, arg, summary, status="ok" if ok else "fail")
+        if duration is not None and summary is not None:
+            summary.append(f" · {_fmt_duration(duration)}", style="faint")
 
-        idx = self._running.pop(tool_call.call_id, None)
+        body = (result.output if ok else str(result.error or "")) or ""
+        eid = str(tool_call.call_id)
+        self._register_exp(
+            eid,
+            {
+                "kind": "tool",
+                "name": name,
+                "arg": arg,
+                "status": "ok" if ok else "fail",
+                "summary": summary,
+                "body": body[:_MAX_BODY_CHARS],
+            },
+            replace_idx=self._running.pop(tool_call.call_id, None),
+        )
         self._running_calls.pop(tool_call.call_id, None)
-        if idx is not None and 0 <= idx < len(self._blocks):
-            self._blocks[idx] = row
-        else:
-            self._add(row)
 
         if diff is not None:
             self._add(self._diff_block(diff))
         elif name == "todos" and ok:
             self._add(self._todos_block(result.output))
 
-    # ── subagent activity (expandable) ────────────────────────────────────
-    def _finish_subagent(self, call_id: str, arg, result) -> None:
-        meta = getattr(result, "metadata", {}) or {}
-        self._subagent_data[call_id] = {
-            "arg": arg,
-            "ok": bool(result.success),
-            "steps": meta.get("subagent_steps") or [],
-            "final": meta.get("subagent_final") or "",
-        }
-        if call_id not in self._subagent_order:
-            self._subagent_order.append(call_id)
+    # ── expandable result blocks (TAB select · ^O expand) ───────────────────
+    def _register_exp(self, eid: str, data: dict, replace_idx: int | None) -> None:
+        prev_newest = self._exp_order[-1] if self._exp_order else None
+        self._exp[eid] = data
+        if eid not in self._exp_order:
+            self._exp_order.append(eid)
 
-        block = self._subagent_block(call_id)
-        idx = self._running.pop(call_id, None)
-        self._running_calls.pop(call_id, None)
-        if idx is not None and 0 <= idx < len(self._blocks):
-            self._blocks[idx] = block
+        block = self._exp_block(eid)
+        if replace_idx is not None and 0 <= replace_idx < len(self._blocks):
+            self._blocks[replace_idx] = block
+            self._exp_idx[eid] = replace_idx
         else:
-            idx = self._add(block)
-        self._subagents[call_id] = idx
+            self._exp_idx[eid] = self._add(block)
+        # The [^O] hint follows the newest block — refresh the previous holder.
+        if prev_newest and prev_newest != eid:
+            self._rebuild(prev_newest)
 
-    def _subagent_block(self, call_id: str) -> RenderableType:
-        data = self._subagent_data.get(call_id, {})
-        steps = data.get("steps", [])
-        n = len(steps)
-        expanded = call_id in self._expanded
+    def _rebuild(self, eid: str) -> None:
+        idx = self._exp_idx.get(eid)
+        if idx is not None and 0 <= idx < len(self._blocks) and eid in self._exp:
+            self._blocks[idx] = self._exp_block(eid)
 
-        summary = Text()
-        summary.append(f"{n} step{'' if n == 1 else 's'}", style="dim")
-        summary.append("  ")
-        summary.append("▾ " if expanded else "▸ ", style="magenta")
-        summary.append(f"[^O] {'collapse' if expanded else 'expand'}", style="magenta")
+    def _select_next(self) -> None:
+        """TAB: cycle inspection selection newest→oldest→(none)."""
+        if not self._exp_order:
+            return
+        seq = list(reversed(self._exp_order))
+        if self._selected is None:
+            new = seq[0]
+        else:
+            try:
+                i = seq.index(self._selected)
+            except ValueError:
+                i = -1
+            new = seq[i + 1] if i + 1 < len(seq) else None
+        old, self._selected = self._selected, new
+        for eid in (old, new):
+            if eid:
+                self._rebuild(eid)
+        self._refresh()
+
+    def _toggle_selected(self) -> None:
+        """^O: expand/collapse the selected (default: most recent) block."""
+        target = self._selected or (self._exp_order[-1] if self._exp_order else None)
+        if target is None:
+            return
+        if target in self._expanded:
+            self._expanded.discard(target)
+        else:
+            self._expanded.add(target)
+        self._rebuild(target)
+        self._refresh()
+
+    def _exp_block(self, eid: str) -> RenderableType:
+        data = self._exp[eid]
+        selected = eid == self._selected
+        newest = bool(self._exp_order) and self._exp_order[-1] == eid
+        expanded = eid in self._expanded
+        show_hint = selected or (self._selected is None and newest)
+
+        if data["kind"] == "compact":
+            return self._compact_block(data, selected, expanded, show_hint)
+
+        if data["kind"] == "subagent":
+            n = len(data.get("steps") or [])
+            summary = Text(f"{n} step{'' if n == 1 else 's'}", style="dim")
+            if data.get("duration") is not None:
+                summary.append(f" · {_fmt_duration(data['duration'])}", style="faint")
+        else:
+            src = data.get("summary")
+            summary = src.copy() if isinstance(src, Text) else Text("done", style="dim")
+        if show_hint:
+            summary.append("  ")
+            summary.append("▾" if expanded else "▸", style="cyan2")
+            summary.append(" [^O]", style="cyan2")
+        if selected:
+            summary.append(" ◀", style="bold cyan")
 
         row = self._tool_row(
-            "subagent_", data.get("arg"), summary,
-            status="ok" if data.get("ok", True) else "fail",
+            data["name"] if data["kind"] == "tool" else "subagent_",
+            data.get("arg"),
+            summary,
+            status=data.get("status", "ok"),
+            selected=selected,
         )
         if not expanded:
             return row
-        return Group(row, self._subagent_nested(call_id))
+        if data["kind"] == "subagent":
+            return Group(row, self._subagent_nested(data))
+        return Group(row, self._body_block(data.get("body", "")))
 
-    def _subagent_nested(self, call_id: str) -> RenderableType:
-        data = self._subagent_data.get(call_id, {})
+    def _compact_block(
+        self, data: dict, selected: bool, expanded: bool, show_hint: bool
+    ) -> RenderableType:
+        line = Text()
+        line.append("[SYS ] ", style="tag.sys")
+        line.append("⟲ ", style="faint")
+        line.append(data.get("note", "context compacted"), style="faint")
+        if show_hint:
+            line.append("  ")
+            line.append("▾" if expanded else "▸", style="cyan2")
+            line.append(" [^O] summary", style="cyan2")
+        if selected:
+            line.append(" ◀", style="bold cyan")
+            line.stylize(f"on {PALETTE['raised']}")
+        if not expanded:
+            return line
+        return Group(line, self._body_block(data.get("body", ""), style="dim"))
+
+    def _body_block(self, raw: str, style: str = "dim") -> RenderableType:
+        """Indented, gutter-prefixed preview of a result body (truncated)."""
+        lines = (raw or "").splitlines() or ["(no output)"]
+        shown = lines[:_MAX_BODY_LINES]
+        text = Text()
+        for ln in shown:
+            text.append("│ ", style="border2")
+            text.append(_shorten(ln, 200) + "\n", style=style)
+        hidden = len(lines) - len(shown)
+        if hidden > 0:
+            text.append("│ ", style="border2")
+            text.append(f"… (+{hidden} more lines)\n", style="faint")
+        return Padding(text, (0, 0, 0, 7))
+
+    # ── subagent activity ─────────────────────────────────────────────────
+    def _finish_subagent(self, call_id: str, arg, result, duration=None) -> None:
+        meta = getattr(result, "metadata", {}) or {}
+        self._register_exp(
+            str(call_id),
+            {
+                "kind": "subagent",
+                "name": "subagent_",
+                "arg": arg,
+                "status": "ok" if result.success else "fail",
+                "steps": meta.get("subagent_steps") or [],
+                "final": meta.get("subagent_final") or "",
+                "duration": duration,
+            },
+            replace_idx=self._running.pop(call_id, None),
+        )
+        self._running_calls.pop(call_id, None)
+
+    def _subagent_nested(self, data: dict) -> RenderableType:
         steps = data.get("steps", [])
         text = Text()
         if not steps:
@@ -895,24 +1126,6 @@ class TUI:
             text.append("└⟩ ", style="magenta2")
             text.append(_shorten(" ".join(final.split()), 100) + "\n", style="dim")
         return Padding(text, (0, 0, 0, 7))
-
-    def _toggle_subagent(self, call_id: str) -> None:
-        """Expand/collapse a specific subagent's activity block."""
-        if call_id not in self._subagents:
-            return
-        if call_id in self._expanded:
-            self._expanded.discard(call_id)
-        else:
-            self._expanded.add(call_id)
-        idx = self._subagents.get(call_id)
-        if idx is not None and 0 <= idx < len(self._blocks):
-            self._blocks[idx] = self._subagent_block(call_id)
-        self._refresh()
-
-    def _toggle_last_subagent(self) -> None:
-        """Expand/collapse the most recent subagent's activity block (^o)."""
-        if self._subagent_order:
-            self._toggle_subagent(self._subagent_order[-1])
 
     # ── content formatting ────────────────────────────────────────────────
     def _primary_arg(self, arguments) -> Text | None:
@@ -939,7 +1152,7 @@ class TUI:
                 dels += 1
         return adds, dels
 
-    def _result_summary(self, name: str, result, diff=None) -> Text | None:
+    def _result_summary(self, name: str, result, diff=None) -> Text:
         if not result.success:
             msg = (str(result.error or "failed").splitlines() or ["failed"])[0]
             return Text(msg[:40] + ("…" if len(msg) > 40 else ""), style="red")
@@ -1121,19 +1334,19 @@ class TUI:
 
         prompt = Text()
         prompt.append("❯ ", style="bold cyan")
-        cursor = (self._tick // 8) % 2 == 0
+        # The cursor exists only while the user is actually typing ("focus" in
+        # a terminal): it blinks when the agent is idle and stays steady while
+        # a run is in progress. The empty placeholder shows no cursor at all.
+        blink_on = (self._tick // 8) % 2 == 0
         if self._input_buffer:
-            # Whatever the user is typing — shown even while the agent works.
             prompt.append(self._input_buffer, style="ink")
-            if cursor:
+            if self._busy or blink_on:
                 prompt.append("▊", style="cyan")
         elif self._busy:
             prompt.append("executing… ", style="dim")
             prompt.append("type to queue the next instruction", style="faint")
         else:
             prompt.append("type an instruction, or / for commands", style="faint")
-            if cursor:
-                prompt.append(" ▊", style="cyan")
         editor = Panel(
             prompt,
             box=box.SQUARE,
@@ -1153,10 +1366,15 @@ class TUI:
         elif self._busy:
             left.append("[^C] INTERRUPT", style="faint")
             left.append("   [ENTER] QUEUE", style="faint")
+            if self._exp_order:
+                left.append("   [TAB·^O] INSPECT", style="faint")
         else:
             left.append("[ENTER] EXECUTE", style="faint")
             left.append("   [/] COMMANDS", style="faint")
-            left.append("   [↑↓·PGUP] SCROLL", style="faint")
+            if self._exp_order:
+                left.append("   [TAB·^O] INSPECT", style="faint")
+            else:
+                left.append("   [↑↓·PGUP] SCROLL", style="faint")
             left.append("   [^C][^C] QUIT", style="faint")
 
         right = Text()
@@ -1190,7 +1408,9 @@ class TUI:
         return layout
 
     # ── feature surfaces (approval, MCP, panels) ─────────────────────────────
-    def show_approval(self, label: str, diff_lines: list[str] | None = None) -> None:
+    def _approval_panel(
+        self, label: str, diff_lines: list[str] | None, decision: bool | None
+    ) -> Panel:
         body = Text()
         body.append("AUTHORIZE ⟩ ", style="dim")
         body.append(label, style="bold ink")
@@ -1201,22 +1421,55 @@ class TUI:
                 style = "mint" if ln.startswith("+") else "red" if ln.startswith("-") else "dim"
                 body.append(ln + "\n", style=style)
         body.append("\n")
-        body.append("[A]", style=f"bold {PALETTE['bg']} on {PALETTE['yellow']}")
-        body.append(" ALLOW ONCE", style="yellow")
-        body.append("      ")
-        body.append("[D]", style=f"bold {PALETTE['bg']} on {PALETTE['red']}")
-        body.append(" DENY", style="red")
-        self._add(
-            Panel(
-                body,
-                box=box.SQUARE,
-                border_style="yellow",
-                style=f"on {PALETTE['card']}",
-                title=Text("▲ APPROVAL REQUIRED", style="bold yellow"),
-                title_align="left",
-                padding=(1, 2),
-            )
+
+        allow_chip = f"bold {PALETTE['bg']} on {PALETTE['yellow']}"
+        deny_chip = f"bold {PALETTE['bg']} on {PALETTE['red']}"
+        if decision is None:
+            body.append("[A]", style=allow_chip)
+            body.append(" ALLOW ONCE", style="yellow")
+            body.append("      ")
+            body.append("[D]", style=deny_chip)
+            body.append(" DENY", style="red")
+        elif decision:
+            body.append("[A] ALLOW ONCE ✓", style=f"bold {PALETTE['bg']} on {PALETTE['mint']}")
+            body.append("      ")
+            body.append("[D] DENY", style="faint")
+        else:
+            body.append("[A] ALLOW ONCE", style="faint")
+            body.append("      ")
+            body.append("[D] DENY ✓", style=deny_chip)
+
+        if decision is None:
+            title, border = Text("▲ APPROVAL REQUIRED", style="bold yellow"), "yellow"
+        elif decision:
+            title, border = Text("✔ APPROVAL · ALLOWED", style="bold mint"), "mint"
+        else:
+            title, border = Text("✕ APPROVAL · DENIED", style="bold red"), "red"
+        return Panel(
+            body,
+            box=box.SQUARE,
+            border_style=border,
+            style=f"on {PALETTE['card']}",
+            title=title,
+            title_align="left",
+            padding=(1, 2),
         )
+
+    def show_approval(self, label: str, diff_lines: list[str] | None = None) -> None:
+        idx = self._add(self._approval_panel(label, diff_lines, None))
+        self._approval_meta = {"idx": idx, "label": label, "diff": diff_lines}
+        self._refresh()
+
+    def resolve_approval(self, allowed: bool) -> None:
+        """Rewrite the pending approval card to show the user's decision."""
+        meta, self._approval_meta = self._approval_meta, None
+        if not meta:
+            return
+        idx = meta["idx"]
+        if 0 <= idx < len(self._blocks):
+            self._blocks[idx] = self._approval_panel(
+                meta["label"], meta["diff"], allowed
+            )
         self._refresh()
 
     def show_mcp_badge(self, connected: int, total: int) -> None:
@@ -1256,6 +1509,44 @@ class TUI:
                     body.append("\n")
         self._emit_panel(body, "MCP SERVERS")
 
+    def show_model_picker(self, models: list[str], current: str) -> None:
+        """Numbered model list — the next submitted number selects one."""
+        body = Text()
+        for i, m in enumerate(models):
+            body.append(f" {i + 1:>2} ", style="bold cyan2")
+            if m == current:
+                body.append("● ", style="cyan")
+                body.append(m, style="bold ink")
+                body.append("  (current)", style="faint")
+            else:
+                body.append("  ")
+                body.append(m, style="ink")
+            body.append("\n")
+        body.append("\n")
+        body.append(
+            "type a number + [ENTER] to select · empty [ENTER] to cancel "
+            "· or /model <name> for any other id",
+            style="faint",
+        )
+        self._emit_panel(body, "SELECT MODEL")
+
+    def show_system(self, message: str) -> None:
+        """A [SYS] line in the transcript — feedback for slash commands."""
+        line = Text.assemble(("[SYS ] ", "tag.sys"), (message, "dim"))
+        if self._is_tty:
+            self._add(line)
+            self._refresh()
+        else:
+            self.console.print(line)
+
+    def show_config(self, pairs: list[tuple[str, str]]) -> None:
+        grid = Table.grid(expand=False, padding=(0, 4))
+        grid.add_column(justify="left", no_wrap=True)
+        grid.add_column(justify="left", no_wrap=True)
+        for key, value in pairs:
+            grid.add_row(Text(key, style="dim"), Text(value, style="cyan2"))
+        self._emit_panel(grid, "ACTIVE CONFIGURATION")
+
     def _emit_panel(self, body: RenderableType, title: str) -> None:
         panel = Panel(
             body,
@@ -1281,7 +1572,7 @@ class TUI:
         ("/compact", "summarize & shrink the context now"),
         ("/context", "show message count in context"),
         ("/stats", "show token usage & turns"),
-        ("/model <name>", "switch the model"),
+        ("/model [name]", "switch the model (no arg: pick from a list)"),
         ("/approval <mode>", "on-request | auto | auto-edit | never | yolo"),
         ("/config", "show current config"),
         ("/save", "save the current session"),
@@ -1301,6 +1592,14 @@ class TUI:
             body.append(desc, style="dim")
             if i < len(self._COMMANDS) - 1:
                 body.append("\n")
+        body.append("\n\n")
+        body.append("keys: ", style="faint")
+        body.append("[TAB]", style="cyan2")
+        body.append(" select a result · ", style="faint")
+        body.append("[^O]", style="cyan2")
+        body.append(" expand/collapse it · ", style="faint")
+        body.append("[↑↓·PGUP/PGDN]", style="cyan2")
+        body.append(" scroll", style="faint")
         self._emit_panel(body, "COMMANDS")
 
     def show_tools(self, tools: list) -> None:
@@ -1375,8 +1674,17 @@ class TUI:
         else:
             self.console.print(line)
 
-    def show_compaction(self, note: str) -> None:
-        self._add(Text.assemble(("[SYS ] ", "tag.sys"), ("⟲ ", "faint"), (note, "faint")))
+    def show_compaction(self, note: str, summary: str | None = None) -> None:
+        """Compaction note; with a summary it becomes an expandable block."""
+        if summary:
+            self._compact_seq += 1
+            self._register_exp(
+                f"compact-{self._compact_seq}",
+                {"kind": "compact", "note": note, "body": summary[:_MAX_BODY_CHARS]},
+                replace_idx=None,
+            )
+        else:
+            self._add(Text.assemble(("[SYS ] ", "tag.sys"), ("⟲ ", "faint"), (note, "faint")))
         self._refresh()
 
     def show_loop(self, message: str) -> None:

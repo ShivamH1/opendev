@@ -58,6 +58,7 @@ class Agent:
 
             # Compact the history before it overflows the context window.
             if self.session.context_manager.needs_compression():
+                yield AgentEvent.compacting("context approaching limit")
                 summary, usage = await self.session.chat_compactor.compress(
                     self.session.context_manager
                 )
@@ -67,7 +68,8 @@ class Agent:
                         self.session.context_manager.set_latest_usage(usage)
                         self.session.context_manager.add_usage(usage)
                     yield AgentEvent.compacted(
-                        "context compacted · summarized prior work to free space"
+                        "context compacted · summarized prior work to free space",
+                        summary,
                     )
 
             response_text = ""
