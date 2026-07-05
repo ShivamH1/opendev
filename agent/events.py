@@ -20,6 +20,7 @@ class AgentEventType(str, Enum):
     TOOL_RUN_START = "tool_run_start"
     TOOL_RUN_COMPLETE = "tool_run_complete"
 
+    COMPACTING = "compacting"
     COMPACTED = "compacted"
     LOOP_DETECTED = "loop_detected"
 
@@ -104,8 +105,14 @@ class AgentEvent:
         )
 
     @classmethod
-    def compacted(cls, note: str) -> AgentEvent:
-        return cls(type=AgentEventType.COMPACTED, data={"note": note})
+    def compacting(cls, note: str) -> AgentEvent:
+        return cls(type=AgentEventType.COMPACTING, data={"note": note})
+
+    @classmethod
+    def compacted(cls, note: str, summary: str | None = None) -> AgentEvent:
+        return cls(
+            type=AgentEventType.COMPACTED, data={"note": note, "summary": summary}
+        )
 
     @classmethod
     def loop_detected(cls, reason: str) -> AgentEvent:
