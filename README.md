@@ -1,5 +1,7 @@
 # OpenDev
 
+![OpenDev](public/OpeningPage.png)
+
 OpenDev is a Python agentic coding CLI. It wraps the OpenAI SDK against an
 OpenRouter-compatible endpoint and drives a multi-turn agent loop with a built-in
 tool suite, a rich terminal UI, and pluggable extension points (custom tools,
@@ -10,6 +12,8 @@ sub-agents, MCP servers, and lifecycle hooks).
 ────────────────────────────────────────────────────────────────────────────────
 > refactor the auth module and run the tests
 ```
+
+<video src="https://github.com/user-attachments/assets/96151f39-3b58-488f-a0e5-3d97bc34ae2a" width="100%" controls></video>
 
 ---
 
@@ -75,21 +79,21 @@ python main.py --demo
 
 ### Slash commands (interactive)
 
-| Command | Action |
-|---|---|
-| `/help` | list commands |
-| `/tools` | list available tools |
-| `/mcp` | show MCP server status |
-| `/clear` | clear the conversation |
-| `/compact` | summarize & shrink the context now |
-| `/context` | show message count in context |
-| `/stats` | token usage & turns |
-| `/model <name>` | switch the model |
-| `/approval <mode>` | `on-request` \| `auto` \| `auto-edit` \| `never` \| `yolo` |
-| `/config` | show current config |
-| `/save`, `/sessions`, `/resume <id>` | session persistence |
-| `/checkpoint [name]`, `/checkpoints`, `/restore <id>` | checkpoints (conversation only) |
-| `/exit`, `/quit` | quit |
+| Command                                               | Action                                                     |
+| ----------------------------------------------------- | ---------------------------------------------------------- |
+| `/help`                                               | list commands                                              |
+| `/tools`                                              | list available tools                                       |
+| `/mcp`                                                | show MCP server status                                     |
+| `/clear`                                              | clear the conversation                                     |
+| `/compact`                                            | summarize & shrink the context now                         |
+| `/context`                                            | show message count in context                              |
+| `/stats`                                              | token usage & turns                                        |
+| `/model <name>`                                       | switch the model                                           |
+| `/approval <mode>`                                    | `on-request` \| `auto` \| `auto-edit` \| `never` \| `yolo` |
+| `/config`                                             | show current config                                        |
+| `/save`, `/sessions`, `/resume <id>`                  | session persistence                                        |
+| `/checkpoint [name]`, `/checkpoints`, `/restore <id>` | checkpoints (conversation only)                            |
+| `/exit`, `/quit`                                      | quit                                                       |
 
 **Keys:** type while the agent works to queue a message · `Ctrl+C` cancels the current
 turn (or, when idle, arms exit) · `Ctrl+O` expands the last sub-agent's activity · when an
@@ -168,6 +172,7 @@ description: Audits code for security vulnerabilities
 tools: read_file, grep, glob, list_dir
 max_turns: 15
 ---
+
 You are a meticulous application-security reviewer. Report each finding with a
 concrete path:line and a suggested fix.
 ```
