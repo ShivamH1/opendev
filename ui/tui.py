@@ -327,6 +327,7 @@ class TUI:
         self._max_turns: int | None = None
         self._busy = False
         self._splash_shown = False  # set on each render pass
+        self._landing_blocks: list[RenderableType] | None = None  # custom landing page
 
         self._input_buffer = ""
         self._input_active = False
@@ -726,6 +727,10 @@ class TUI:
 
     # ── boot splash (empty transcript) ──────────────────────────────────────
     def _splash_blocks(self) -> list[RenderableType]:
+        # Custom landing page (set by demo or other callers).
+        if self._landing_blocks is not None:
+            return self._landing_blocks
+
         width = self.console.size.width
         blocks: list[RenderableType] = []
 
