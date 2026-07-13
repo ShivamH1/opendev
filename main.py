@@ -500,9 +500,20 @@ class CLI:
 @click.option(
     "--demo", is_flag=True, help="Preview the terminal UI with sample content"
 )
-def main(prompt: str | None, cwd: str | None, demo: bool):
+@click.option(
+    "--showcase",
+    is_flag=True,
+    help="Run the self-playing demo reel (scripted brain, real tools) for recording",
+)
+def main(prompt: str | None, cwd: str | None, demo: bool, showcase: bool):
     if demo:
         run_demo()
+        return
+
+    if showcase:
+        from demo.runner import run_showcase
+
+        run_showcase()
         return
 
     try:
