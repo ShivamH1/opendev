@@ -90,6 +90,29 @@ async def main():
     res4 = await reg.invoke("shell", {"command": "echo compat"}, CWD)
     check("invoke: no approval_manager still runs", res4.success is True and "compat" in res4.output)
 
+    # ---- registry.invoke plumbs a diff into the confirmation (wiring test) ----
+    from tools.builtin.write_file import WriteFileTool
+    import tempfile
+
+    outside_tmp = Path(tempfile.mkdtemp(prefix="opendev_outside_"))
+    reg_wf = ToolRegistry(Config())
+    reg_wf.register_tool(WriteFileTool(Config()))
+    seen = {}
+
+    async def cap_cb(conf):
+        seen["diff"] = conf.diff
+        return False  # deny — we only care that the diff was plumbed through
+
+    mgr_wf = ApprovalManager(ApprovalPolicy.ON_REQUEST, CWD, confirmation_callback=cap_cb)
+    await reg_wf.invoke(
+        "write_file",
+        {"path": str(outside_tmp / "x.txt"), "content": "new\n"},
+        CWD,
+        approval_manager=mgr_wf,
+    )
+    check("registry.invoke plumbs a diff into the confirmation",
+          seen.get("diff") is not None and seen["diff"].new_content == "new\n")
+
     print("\n=== SUMMARY ===")
     failed = [l for l, ok in results if not ok]
     print(f"{len(results)-len(failed)}/{len(results)} passed")

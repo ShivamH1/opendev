@@ -1423,7 +1423,14 @@ class TUI:
         if diff_lines:
             body.append("\n")
             for ln in diff_lines:
-                style = "mint" if ln.startswith("+") else "red" if ln.startswith("-") else "dim"
+                if ln.startswith("---") or ln.startswith("+++") or ln.startswith("@@"):
+                    style = "dim"
+                elif ln.startswith("+"):
+                    style = "mint"
+                elif ln.startswith("-"):
+                    style = "red"
+                else:
+                    style = "dim"
                 body.append(ln + "\n", style=style)
         body.append("\n")
 

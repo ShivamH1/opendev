@@ -92,6 +92,11 @@ class WriteFileTool(Tool):
         if existed:
             try:
                 old_content = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                try:
+                    old_content = path.read_text(encoding="latin-1")
+                except Exception:
+                    return base
             except Exception:
                 return base  # unreadable: fall back to label-only
 

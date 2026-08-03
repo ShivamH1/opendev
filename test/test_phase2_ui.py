@@ -113,6 +113,7 @@ async def main():
                 allowed_nontty = await cli._confirm(conf_nontty)
         check("non-tty confirm prints the diff", "+new" in buf.getvalue())
         check("non-tty confirm still returns the allow decision", allowed_nontty is True)
+        cli.tui._is_tty = True
 
     print("\n=== SUMMARY ===")
     failed = [l for l, ok in results if not ok]

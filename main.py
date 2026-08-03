@@ -14,6 +14,11 @@ import sys
 # Sentinel pushed onto the message queue to tell the processor loop to stop.
 _SHUTDOWN = object()
 
+# On-screen approval diff cap — intentionally separate from FileDiff.MAX_LINES
+# (400, the model-facing cap): this one bounds a small on-screen element, not
+# scrollback the user is expected to page through.
+_APPROVAL_DIFF_MAX_LINES = 60
+
 
 def _cap_preview_lines(lines: list[str], limit: int) -> list[str]:
     """Cap a diff's on-screen line count for the approval card.
@@ -252,7 +257,9 @@ class CLI:
         path = params.get("path") or params.get("file_path") or ""
         label = f"{name} → {path}"
         if confirmation.diff is not None:
-            lines = _cap_preview_lines(confirmation.diff.to_diff().splitlines(), limit=60)
+            lines = _cap_preview_lines(
+                confirmation.diff.to_diff().splitlines(), limit=_APPROVAL_DIFF_MAX_LINES
+            )
             return label, lines
         return label, None
 

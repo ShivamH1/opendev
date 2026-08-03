@@ -7,7 +7,7 @@ sys.path.insert(0, str(REPO))
 os.chdir(REPO)
 
 from config.config import Config
-from tools.base import ToolInvocation, FileDiff
+from tools.base import ToolInvocation
 from tools.builtin.read_file import ReadFileTool
 from tools.builtin.write_file import WriteFileTool
 from tools.builtin.edit_file import EditTool
@@ -53,6 +53,12 @@ async def main():
           and conf.diff.old_content == "" and conf.diff.is_new_file is True)
     check("get_confirmation new-file preview does not create the file",
           not (tmp / "brand_new_wf.py").exists())
+
+    latin1_wf_path = tmp / "latin1_write.txt"
+    latin1_wf_path.write_bytes("café\n".encode("latin-1"))  # invalid UTF-8 bytes
+    conf = await wf.get_confirmation(inv(path="latin1_write.txt", content="CAFE\n"))
+    check("write_file get_confirmation previews a latin-1 file via fallback",
+          conf is not None and conf.diff is not None and conf.diff.new_content == "CAFE\n")
 
     # ---- read_file ----
     rf = ReadFileTool(cfg)
@@ -120,6 +126,12 @@ async def main():
 
     conf = await ed.get_confirmation(inv(path="note.txt", old_string="zzz_no_match", new_string="x"))
     check("get_confirmation: no-match -> no diff", conf is not None and conf.diff is None)
+
+    latin1_path = tmp / "latin1_edit.txt"
+    latin1_path.write_bytes("café\n".encode("latin-1"))  # invalid UTF-8 bytes
+    conf = await ed.get_confirmation(inv(path="latin1_edit.txt", old_string="caf", new_string="CAF"))
+    check("get_confirmation previews a latin-1 file via fallback",
+          conf is not None and conf.diff is not None and "CAF" in conf.diff.new_content)
 
     # ---- list_dir ----
     (tmp / "subdir").mkdir(exist_ok=True)

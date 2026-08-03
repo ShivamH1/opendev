@@ -135,7 +135,7 @@ class EditTool(Tool):
 
         result = compute_edit(old_content, params.old_string, params.new_string, params.replace_all)
         if isinstance(result, EditError):
-            return ToolResult.error_result(result.message)
+            return ToolResult.error_result(f"{result.message} (file: {path})")
         new_content, replaced = result
 
         try:
@@ -181,6 +181,11 @@ class EditTool(Tool):
 
         try:
             old_content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            try:
+                old_content = path.read_text(encoding="latin-1")
+            except Exception:
+                return base
         except Exception:
             return base  # unreadable: fall back to label-only
 
