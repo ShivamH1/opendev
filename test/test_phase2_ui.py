@@ -9,7 +9,7 @@ os.chdir(REPO)
 from config.config import Config, ApprovalPolicy
 from agent.agent import Agent
 from main import CLI
-from tools.base import ToolConfirmation
+from tools.base import ToolConfirmation, FileDiff
 
 results = []
 def check(label, cond):
@@ -22,6 +22,13 @@ async def main():
     async with Agent(cli.config, confirmation_callback=cli._confirm) as agent:
         cli.agent = agent
         session = agent.session
+
+        # ---- ToolConfirmation.diff field ----
+        conf_no_diff = ToolConfirmation("write_file", {"path": "x"}, "d")
+        check("ToolConfirmation.diff defaults to None", conf_no_diff.diff is None)
+        fd = FileDiff(path=Path("x"), old_content="a\n", new_content="b\n")
+        conf_with_diff = ToolConfirmation("write_file", {"path": "x"}, "d", diff=fd)
+        check("ToolConfirmation.diff can be set", conf_with_diff.diff is fd)
 
         # ---- command router ----
         check("/help handled", await cli._handle_command("/help") is True)

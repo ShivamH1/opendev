@@ -86,6 +86,7 @@ class ToolConfirmation:
     tool_name: str
     params: dict[str, Any]
     description: str
+    diff: "FileDiff | None" = None
 
 
 class Tool(abc.ABC):
