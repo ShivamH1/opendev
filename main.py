@@ -14,6 +14,20 @@ import sys
 # Sentinel pushed onto the message queue to tell the processor loop to stop.
 _SHUTDOWN = object()
 
+
+def _cap_preview_lines(lines: list[str], limit: int) -> list[str]:
+    """Cap a diff's on-screen line count for the approval card.
+
+    Independent of and smaller than FileDiff.MAX_LINES (400), which caps what the
+    model sees in ToolResult.output — the approval card is a small on-screen element,
+    not scrollback the user is expected to page through.
+    """
+    if len(lines) <= limit:
+        return lines
+    extra = len(lines) - limit
+    return lines[:limit] + [f"... [{extra} more lines, full diff in the tool result]"]
+
+
 console = get_console()
 
 
@@ -236,7 +250,11 @@ class CLI:
         if name == "shell":
             return f"run shell command: {params.get('command', '')}", None
         path = params.get("path") or params.get("file_path") or ""
-        return f"{name} → {path}", None
+        label = f"{name} → {path}"
+        if confirmation.diff is not None:
+            lines = _cap_preview_lines(confirmation.diff.to_diff().splitlines(), limit=60)
+            return label, lines
+        return label, None
 
     async def _confirm(self, confirmation) -> bool:
         """Confirmation callback handed to the ApprovalManager.

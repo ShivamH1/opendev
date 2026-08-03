@@ -74,6 +74,34 @@ async def main():
         denied = await deny_task
         check("approval: 'd' -> denied", denied is False)
 
+        # ---- _cap_preview_lines ----
+        from main import _cap_preview_lines
+        short = ["a", "b", "c"]
+        check("_cap_preview_lines passes through under the limit",
+              _cap_preview_lines(short, limit=60) == short)
+        long_lines = [f"line{i}" for i in range(65)]
+        capped = _cap_preview_lines(long_lines, limit=60)
+        check("_cap_preview_lines truncates over the limit", len(capped) == 61)
+        check("_cap_preview_lines appends a count note",
+              "5 more lines" in capped[-1])
+
+        # ---- _approval_view surfaces a capped diff ----
+        fd_short = FileDiff(path=Path("a.txt"), old_content="x\n", new_content="y\n")
+        conf_short = ToolConfirmation("write_file", {"path": "a.txt"}, "d", diff=fd_short)
+        label, lines = cli._approval_view(conf_short)
+        check("_approval_view returns a label with the path", "a.txt" in label)
+        check("_approval_view returns diff lines when diff is set",
+              lines is not None and any(ln.startswith("+y") for ln in lines))
+
+        conf_none = ToolConfirmation("write_file", {"path": "a.txt"}, "d")
+        _, lines_none = cli._approval_view(conf_none)
+        check("_approval_view returns None diff_lines when diff is unset", lines_none is None)
+
+        conf_shell = ToolConfirmation("shell", {"command": "ls"}, "d")
+        label_shell, lines_shell = cli._approval_view(conf_shell)
+        check("_approval_view: shell label unaffected", "ls" in label_shell)
+        check("_approval_view: shell has no diff lines", lines_shell is None)
+
     print("\n=== SUMMARY ===")
     failed = [l for l, ok in results if not ok]
     print(f"{len(results)-len(failed)}/{len(results)} passed")
