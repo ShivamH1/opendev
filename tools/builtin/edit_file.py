@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from pydantic import BaseModel, Field
 
 from tools.base import FileDiff, Tool, ToolInvocation, ToolKind, ToolResult
@@ -27,6 +29,54 @@ class EditParams(BaseModel):
             "match exactly once."
         ),
     )
+
+
+@dataclass
+class EditError:
+    """A pure computation failure from compute_edit — no I/O has happened."""
+
+    message: str
+
+
+def _no_match_hint(content: str, old_string: str) -> str:
+    msg = (
+        "old_string not found in the file. The match must be exact, including whitespace, "
+        "indentation, and line breaks."
+    )
+    terms = old_string.split()
+    if terms:
+        term = terms[0]
+        similar = [line for line in content.splitlines() if term in line][:3]
+        if similar:
+            preview = "\n".join(f"  {line}" for line in similar)
+            msg += f"\n\nLines containing '{term}':\n{preview}"
+    return msg
+
+
+def compute_edit(
+    old_content: str, old_string: str, new_string: str, replace_all: bool
+) -> tuple[str, int] | EditError:
+    """Compute the result of an edit without touching disk.
+
+    Returns (new_content, replaced_count) on success, or an EditError describing why
+    the edit can't be applied. Pure — safe to call for a confirmation preview as well
+    as for real execution.
+    """
+    if old_string == new_string:
+        return EditError("old_string and new_string are identical; nothing to change.")
+
+    count = old_content.count(old_string)
+    if count == 0:
+        return EditError(_no_match_hint(old_content, old_string))
+    if count > 1 and not replace_all:
+        return EditError(
+            f"old_string matches {count} times. Add surrounding context to make it "
+            "unique, or set replace_all=true to replace every occurrence."
+        )
+
+    if replace_all:
+        return old_content.replace(old_string, new_string), count
+    return old_content.replace(old_string, new_string, 1), 1
 
 
 class EditTool(Tool):
@@ -83,39 +133,17 @@ class EditTool(Tool):
         except Exception as e:
             return ToolResult.error_result(f"Failed to read file: {e}")
 
-        if params.old_string == params.new_string:
-            return ToolResult.error_result(
-                "old_string and new_string are identical; nothing to change."
-            )
-
-        count = old_content.count(params.old_string)
-
-        if count == 0:
-            return ToolResult.error_result(
-                self._no_match_error(old_content, params.old_string)
-            )
-
-        if count > 1 and not params.replace_all:
-            return ToolResult.error_result(
-                f"old_string matches {count} times in {path}. Add surrounding context to make "
-                "it unique, or set replace_all=true to replace every occurrence."
-            )
-
-        if params.replace_all:
-            new_content = old_content.replace(params.old_string, params.new_string)
-            replaced = count
-        else:
-            new_content = old_content.replace(params.old_string, params.new_string, 1)
-            replaced = 1
+        result = compute_edit(old_content, params.old_string, params.new_string, params.replace_all)
+        if isinstance(result, EditError):
+            return ToolResult.error_result(result.message)
+        new_content, replaced = result
 
         try:
             path.write_text(new_content, encoding="utf-8")
         except Exception as e:
             return ToolResult.error_result(f"Failed to write file: {e}")
 
-        file_diff = FileDiff(
-            path=path, old_content=old_content, new_content=new_content
-        )
+        file_diff = FileDiff(path=path, old_content=old_content, new_content=new_content)
         diff_text = file_diff.to_diff()
         line_delta = len(new_content.splitlines()) - len(old_content.splitlines())
         output = f"Edited {path} ({replaced} replacement(s), {line_delta:+d} lines)"
@@ -131,18 +159,3 @@ class EditTool(Tool):
                 "line_delta": line_delta,
             },
         )
-
-    def _no_match_error(self, content: str, old_string: str) -> str:
-        msg = (
-            "old_string not found in the file. The match must be exact, including whitespace, "
-            "indentation, and line breaks."
-        )
-        # Surface up to 3 lines that share the first search term, to help the model retry.
-        terms = old_string.split()
-        if terms:
-            term = terms[0]
-            similar = [line for line in content.splitlines() if term in line][:3]
-            if similar:
-                preview = "\n".join(f"  {line}" for line in similar)
-                msg += f"\n\nLines containing '{term}':\n{preview}"
-        return msg

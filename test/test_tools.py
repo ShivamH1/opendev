@@ -55,6 +55,27 @@ async def main():
     r = await ed.execute(inv(path="note.txt", old_string="zzz", new_string="x"))
     check("edit no-match -> error", r.success is False and "not found" in r.error.lower())
 
+    # ---- edit_file.compute_edit (pure function, no I/O) ----
+    from tools.builtin.edit_file import compute_edit, EditError
+
+    result = compute_edit("alpha\nbeta\n", "alpha", "ALPHA", False)
+    check("compute_edit replaces unique string", result == ("ALPHA\nbeta\n", 1))
+
+    result = compute_edit("a b b\n", "b", "B", True)
+    check("compute_edit replace_all replaces every occurrence", result == ("a B B\n", 2))
+
+    result = compute_edit("same\n", "same\n", "same\n", False)
+    check("compute_edit identical strings -> EditError",
+          isinstance(result, EditError) and "identical" in result.message)
+
+    result = compute_edit("hello\n", "zzz", "x", False)
+    check("compute_edit no match -> EditError",
+          isinstance(result, EditError) and "not found" in result.message.lower())
+
+    result = compute_edit("b b\n", "b", "B", False)
+    check("compute_edit ambiguous match -> EditError",
+          isinstance(result, EditError) and "matches 2 times" in result.message)
+
     # ---- list_dir ----
     (tmp / "subdir").mkdir(exist_ok=True)
     ld = ListDirTool(cfg)
