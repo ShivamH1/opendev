@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
 
-from tools.base import FileDiff, Tool, ToolInvocation, ToolKind, ToolResult
+from tools.base import FileDiff, Tool, ToolConfirmation, ToolInvocation, ToolKind, ToolResult
 from utils.paths import ensure_parent_directory, is_binary_file, resolve_path
 
 
@@ -159,3 +159,35 @@ class EditTool(Tool):
                 "line_delta": line_delta,
             },
         )
+
+    async def get_confirmation(self, invocation: ToolInvocation) -> ToolConfirmation | None:
+        base = await super().get_confirmation(invocation)
+        if base is None:
+            return None
+
+        params = EditParams(**invocation.params)
+        path = resolve_path(invocation.cwd, params.path)
+
+        if params.old_string == "":
+            if path.exists():
+                return base  # execute() will error: "file already exists"
+            base.diff = FileDiff(
+                path=path, old_content="", new_content=params.new_string, is_new_file=True
+            )
+            return base
+
+        if not path.exists() or not path.is_file() or is_binary_file(path):
+            return base  # execute() will error: not found / not a file / binary
+
+        try:
+            old_content = path.read_text(encoding="utf-8")
+        except Exception:
+            return base  # unreadable: fall back to label-only
+
+        result = compute_edit(old_content, params.old_string, params.new_string, params.replace_all)
+        if isinstance(result, EditError):
+            return base  # no valid preview; execute() will surface the same error
+
+        new_content, _ = result
+        base.diff = FileDiff(path=path, old_content=old_content, new_content=new_content)
+        return base

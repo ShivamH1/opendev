@@ -7,7 +7,7 @@ sys.path.insert(0, str(REPO))
 os.chdir(REPO)
 
 from config.config import Config
-from tools.base import ToolInvocation
+from tools.base import ToolInvocation, FileDiff
 from tools.builtin.read_file import ReadFileTool
 from tools.builtin.write_file import WriteFileTool
 from tools.builtin.edit_file import EditTool
@@ -75,6 +75,34 @@ async def main():
     result = compute_edit("b b\n", "b", "B", False)
     check("compute_edit ambiguous match -> EditError",
           isinstance(result, EditError) and "matches 2 times" in result.message)
+
+    # ---- edit_file.EditTool.get_confirmation (diff preview, no write) ----
+    before = (tmp / "note.txt").read_text()  # "ALPHA\nbeta\n" from the edit test above
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="ALPHA", new_string="OMEGA"))
+    check("get_confirmation returns a diff for an in-scope edit",
+          conf is not None and conf.diff is not None
+          and conf.diff.new_content == "OMEGA\nbeta\n")
+    check("get_confirmation does not write the file",
+          (tmp / "note.txt").read_text() == before)
+
+    conf = await ed.get_confirmation(inv(path="brand_new.txt", old_string="", new_string="hi\n"))
+    check("get_confirmation shows a new-file diff for edit-as-create",
+          conf is not None and conf.diff is not None
+          and conf.diff.is_new_file and conf.diff.old_content == "")
+    check("get_confirmation new-file preview does not create the file",
+          not (tmp / "brand_new.txt").exists())
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="", new_string="x"))
+    check("get_confirmation: old_string='' on existing file -> no diff",
+          conf is not None and conf.diff is None)
+
+    conf = await ed.get_confirmation(inv(path="does_not_exist.txt", old_string="a", new_string="b"))
+    check("get_confirmation: missing path -> no diff",
+          conf is not None and conf.diff is None)
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="zzz_no_match", new_string="x"))
+    check("get_confirmation: no-match -> no diff", conf is not None and conf.diff is None)
 
     # ---- list_dir ----
     (tmp / "subdir").mkdir(exist_ok=True)
