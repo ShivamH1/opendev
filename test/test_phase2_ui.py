@@ -1,6 +1,7 @@
 """Phase 2 — Slash-command router + interactive approval future."""
-import os, sys, asyncio
+import os, sys, asyncio, io, contextlib
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -101,6 +102,17 @@ async def main():
         label_shell, lines_shell = cli._approval_view(conf_shell)
         check("_approval_view: shell label unaffected", "ls" in label_shell)
         check("_approval_view: shell has no diff lines", lines_shell is None)
+
+        # ---- non-tty fallback prints the diff before prompting ----
+        cli.tui._is_tty = False
+        fd_nontty = FileDiff(path=Path("b.txt"), old_content="old\n", new_content="new\n")
+        conf_nontty = ToolConfirmation("write_file", {"path": "b.txt"}, "d", diff=fd_nontty)
+        buf = io.StringIO()
+        with patch("builtins.input", return_value="a"):
+            with contextlib.redirect_stdout(buf):
+                allowed_nontty = await cli._confirm(conf_nontty)
+        check("non-tty confirm prints the diff", "+new" in buf.getvalue())
+        check("non-tty confirm still returns the allow decision", allowed_nontty is True)
 
     print("\n=== SUMMARY ===")
     failed = [l for l, ok in results if not ok]

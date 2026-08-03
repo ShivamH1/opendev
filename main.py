@@ -279,6 +279,9 @@ class CLI:
                 self._approval_future = None
                 self.tui.clear_notice()
 
+        if diff:
+            for ln in diff:
+                print(ln)
         try:
             ans = (
                 await asyncio.to_thread(input, f"Allow {label}? [a/d]: ")
