@@ -37,6 +37,23 @@ async def main():
     check("write_file creates file", r.success and (tmp / "hello.py").read_text() == "print('hi')\n")
     check("write_file reports created", "Created" in r.output)
 
+    # ---- write_file.WriteFileTool.get_confirmation (diff preview, no write) ----
+    conf = await wf.get_confirmation(inv(path="hello.py", content="print('bye')\n"))
+    check("get_confirmation shows diff for overwrite",
+          conf is not None and conf.diff is not None
+          and conf.diff.old_content == "print('hi')\n"
+          and conf.diff.new_content == "print('bye')\n"
+          and conf.diff.is_new_file is False)
+    check("get_confirmation overwrite preview does not touch the file",
+          (tmp / "hello.py").read_text() == "print('hi')\n")
+
+    conf = await wf.get_confirmation(inv(path="brand_new_wf.py", content="x = 1\n"))
+    check("get_confirmation shows new-file diff",
+          conf is not None and conf.diff is not None
+          and conf.diff.old_content == "" and conf.diff.is_new_file is True)
+    check("get_confirmation new-file preview does not create the file",
+          not (tmp / "brand_new_wf.py").exists())
+
     # ---- read_file ----
     rf = ReadFileTool(cfg)
     r = await rf.execute(inv(path="hello.py"))

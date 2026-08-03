@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 
-from tools.base import FileDiff, Tool, ToolInvocation, ToolKind, ToolResult
+from tools.base import FileDiff, Tool, ToolConfirmation, ToolInvocation, ToolKind, ToolResult
 from utils.paths import ensure_parent_directory, resolve_path
 
 
@@ -78,3 +78,24 @@ class WriteFileTool(Tool):
                 "bytes": byte_count,
             },
         )
+
+    async def get_confirmation(self, invocation: ToolInvocation) -> ToolConfirmation | None:
+        base = await super().get_confirmation(invocation)
+        if base is None:
+            return None
+
+        params = WriteFileParams(**invocation.params)
+        path = resolve_path(invocation.cwd, params.path)
+
+        old_content = ""
+        existed = path.exists()
+        if existed:
+            try:
+                old_content = path.read_text(encoding="utf-8")
+            except Exception:
+                return base  # unreadable: fall back to label-only
+
+        base.diff = FileDiff(
+            path=path, old_content=old_content, new_content=params.content, is_new_file=not existed
+        )
+        return base
