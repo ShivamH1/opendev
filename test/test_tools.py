@@ -37,6 +37,29 @@ async def main():
     check("write_file creates file", r.success and (tmp / "hello.py").read_text() == "print('hi')\n")
     check("write_file reports created", "Created" in r.output)
 
+    # ---- write_file.WriteFileTool.get_confirmation (diff preview, no write) ----
+    conf = await wf.get_confirmation(inv(path="hello.py", content="print('bye')\n"))
+    check("get_confirmation shows diff for overwrite",
+          conf is not None and conf.diff is not None
+          and conf.diff.old_content == "print('hi')\n"
+          and conf.diff.new_content == "print('bye')\n"
+          and conf.diff.is_new_file is False)
+    check("get_confirmation overwrite preview does not touch the file",
+          (tmp / "hello.py").read_text() == "print('hi')\n")
+
+    conf = await wf.get_confirmation(inv(path="brand_new_wf.py", content="x = 1\n"))
+    check("get_confirmation shows new-file diff",
+          conf is not None and conf.diff is not None
+          and conf.diff.old_content == "" and conf.diff.is_new_file is True)
+    check("get_confirmation new-file preview does not create the file",
+          not (tmp / "brand_new_wf.py").exists())
+
+    latin1_wf_path = tmp / "latin1_write.txt"
+    latin1_wf_path.write_bytes("café\n".encode("latin-1"))  # invalid UTF-8 bytes
+    conf = await wf.get_confirmation(inv(path="latin1_write.txt", content="CAFE\n"))
+    check("write_file get_confirmation previews a latin-1 file via fallback",
+          conf is not None and conf.diff is not None and conf.diff.new_content == "CAFE\n")
+
     # ---- read_file ----
     rf = ReadFileTool(cfg)
     r = await rf.execute(inv(path="hello.py"))
@@ -54,6 +77,61 @@ async def main():
     # ---- edit: no match ----
     r = await ed.execute(inv(path="note.txt", old_string="zzz", new_string="x"))
     check("edit no-match -> error", r.success is False and "not found" in r.error.lower())
+
+    # ---- edit_file.compute_edit (pure function, no I/O) ----
+    from tools.builtin.edit_file import compute_edit, EditError
+
+    result = compute_edit("alpha\nbeta\n", "alpha", "ALPHA", False)
+    check("compute_edit replaces unique string", result == ("ALPHA\nbeta\n", 1))
+
+    result = compute_edit("a b b\n", "b", "B", True)
+    check("compute_edit replace_all replaces every occurrence", result == ("a B B\n", 2))
+
+    result = compute_edit("same\n", "same\n", "same\n", False)
+    check("compute_edit identical strings -> EditError",
+          isinstance(result, EditError) and "identical" in result.message)
+
+    result = compute_edit("hello\n", "zzz", "x", False)
+    check("compute_edit no match -> EditError",
+          isinstance(result, EditError) and "not found" in result.message.lower())
+
+    result = compute_edit("b b\n", "b", "B", False)
+    check("compute_edit ambiguous match -> EditError",
+          isinstance(result, EditError) and "matches 2 times" in result.message)
+
+    # ---- edit_file.EditTool.get_confirmation (diff preview, no write) ----
+    before = (tmp / "note.txt").read_text()  # "ALPHA\nbeta\n" from the edit test above
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="ALPHA", new_string="OMEGA"))
+    check("get_confirmation returns a diff for an in-scope edit",
+          conf is not None and conf.diff is not None
+          and conf.diff.new_content == "OMEGA\nbeta\n")
+    check("get_confirmation does not write the file",
+          (tmp / "note.txt").read_text() == before)
+
+    conf = await ed.get_confirmation(inv(path="brand_new.txt", old_string="", new_string="hi\n"))
+    check("get_confirmation shows a new-file diff for edit-as-create",
+          conf is not None and conf.diff is not None
+          and conf.diff.is_new_file and conf.diff.old_content == "")
+    check("get_confirmation new-file preview does not create the file",
+          not (tmp / "brand_new.txt").exists())
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="", new_string="x"))
+    check("get_confirmation: old_string='' on existing file -> no diff",
+          conf is not None and conf.diff is None)
+
+    conf = await ed.get_confirmation(inv(path="does_not_exist.txt", old_string="a", new_string="b"))
+    check("get_confirmation: missing path -> no diff",
+          conf is not None and conf.diff is None)
+
+    conf = await ed.get_confirmation(inv(path="note.txt", old_string="zzz_no_match", new_string="x"))
+    check("get_confirmation: no-match -> no diff", conf is not None and conf.diff is None)
+
+    latin1_path = tmp / "latin1_edit.txt"
+    latin1_path.write_bytes("café\n".encode("latin-1"))  # invalid UTF-8 bytes
+    conf = await ed.get_confirmation(inv(path="latin1_edit.txt", old_string="caf", new_string="CAF"))
+    check("get_confirmation previews a latin-1 file via fallback",
+          conf is not None and conf.diff is not None and "CAF" in conf.diff.new_content)
 
     # ---- list_dir ----
     (tmp / "subdir").mkdir(exist_ok=True)
