@@ -74,6 +74,12 @@ For a read-kind run:
    order — keeps conversation history and `tool_call_id` pairing deterministic regardless
    of which read actually finished first over the wire.
 
+Every builtin READ tool is synchronous blocking I/O with no real await point, so each
+batched call's invoke chain (hooks + `tool.execute`) runs via `asyncio.to_thread` on a
+thread-local event loop rather than directly on the main loop — this is what makes the
+batching deliver an actual wall-clock win instead of just restructuring already-sequential
+execution.
+
 For a non-read run, behavior is byte-identical to today's loop: start event, invoke,
 append result, complete event, one call at a time.
 
@@ -90,8 +96,10 @@ being batched are reads only.
 
 ### Concurrency bound
 
-`asyncio.Semaphore(4)`, module-level constant in `agent/agent.py`. Not configurable. A
-20-read batch runs in waves of 4; a 3-read batch runs fully concurrently.
+`asyncio.Semaphore(4)`, instance-scoped on `Agent` (set in `__init__`, one semaphore per
+`Agent` instance). Not configurable. A 20-read batch runs in waves of 4; a 3-read batch runs
+fully concurrently. Instance-scoped rather than module-level: each `Agent` gets its own
+bounded budget, avoiding any cross-instance or cross-event-loop sharing hazard.
 
 ## Error handling
 
@@ -104,7 +112,7 @@ being batched are reads only.
 
 ## Testing
 
-New assertions in `test/test_phase3.py` (existing home for agent-loop tests):
+New assertions in `test/test_parallel_reads.py` (dedicated test file for this feature):
 
 1. **Wall-clock reduction:** fake read tools with `asyncio.sleep` delays; a 4-call read
    batch completes in roughly `max(delays)` time, not `sum(delays)`.
@@ -121,7 +129,7 @@ New assertions in `test/test_phase3.py` (existing home for agent-loop tests):
 
 ## Files touched
 
-**Changed:** `agent/agent.py` (dispatch loop), `test/test_phase3.py` (new assertions).
+**Changed:** `agent/agent.py` (dispatch loop), `test/test_parallel_reads.py` (new assertions).
 
 Nothing else — no changes to `tools/base.py`, `tools/registry.py`, `config/config.py`, or
 any `tools/builtin/*` tool.

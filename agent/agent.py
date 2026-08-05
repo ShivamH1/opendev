@@ -11,6 +11,8 @@ import asyncio
 
 
 class Agent:
+    _READ_BATCH_CONCURRENCY = 4
+
     def __init__(
         self,
         config: Config,
@@ -20,7 +22,7 @@ class Agent:
         self.session: Session | None = Session(config)
         self.session.approval_manager.confirmation_callback = confirmation_callback
         self._pending_tool_calls: list[ToolCall] = []
-        self._read_batch_semaphore = asyncio.Semaphore(4)
+        self._read_batch_semaphore = asyncio.Semaphore(self._READ_BATCH_CONCURRENCY)
 
     async def run(self, message: str):
         await self.session.hook_system.trigger_before_agent(message)
@@ -52,7 +54,11 @@ class Agent:
         read_run: list[ToolCall] = []
         for tc in tool_calls:
             tool = self.session.tool_registry.get(tc.name)
-            is_read = tool is not None and tool.kind == ToolKind.READ
+            is_read = (
+                tool is not None
+                and tool.kind == ToolKind.READ
+                and not tool.is_mutating(tc.arguments or {})
+            )
             if is_read:
                 read_run.append(tc)
                 continue
@@ -77,9 +83,17 @@ class Agent:
             error_msg = f"Tool execution failed: {str(e)}"
             return ToolResult.error_result(error=error_msg, output=error_msg)
 
+    def _invoke_tool_call_in_thread(self, tc: ToolCall, cwd) -> ToolResult:
+        """Runs the full invoke chain (hooks + tool.execute) on a fresh,
+        thread-local event loop, so a blocking READ tool's file I/O doesn't
+        stall the main loop. Safe because HookSystem holds no shared asyncio
+        primitives and the batch semaphore is acquired/released on the main
+        loop, never inside this thread."""
+        return asyncio.run(self._invoke_tool_call(tc, cwd))
+
     async def _invoke_read_bounded(self, tc: ToolCall, cwd) -> ToolResult:
         async with self._read_batch_semaphore:
-            return await self._invoke_tool_call(tc, cwd)
+            return await asyncio.to_thread(self._invoke_tool_call_in_thread, tc, cwd)
 
     def _finalize_tool_result(self, tc: ToolCall, result: ToolResult) -> AgentEvent:
         content = (

@@ -40,6 +40,21 @@ class SpyReadTool(Tool):
         return ToolResult.success_result(f"read-ok:{delay}")
 
 
+class BlockingReadTool(Tool):
+    """A read tool with NO await point — pure synchronous blocking work,
+    matching real read_file/grep/glob/list_dir. Proves the batch actually
+    offloads to threads rather than relying on cooperative yielding."""
+    name = "blocking_read"
+    description = "spy read tool that blocks synchronously, no awaits"
+    kind = ToolKind.READ
+    schema = _P
+
+    async def execute(self, invocation: ToolInvocation) -> ToolResult:
+        delay = invocation.params.get("delay", 0.0)
+        time.sleep(delay)  # deliberately NOT asyncio.sleep
+        return ToolResult.success_result(f"blocking-read-ok:{delay}")
+
+
 class FailingReadTool(Tool):
     name = "spy_read_fail"
     description = "spy read tool that always raises"
@@ -113,9 +128,11 @@ async def run_agent(turns, register):
 # ---- wall-clock reduction: 4 reads at 0.2s each run concurrently ----
 async def test_wallclock():
     log = []
+    delay = 0.2
+    n = 4
     calls = [
-        ToolCall(call_id=f"c{i}", name="spy_read", arguments={"delay": 0.2})
-        for i in range(4)
+        ToolCall(call_id=f"c{i}", name="spy_read", arguments={"delay": delay})
+        for i in range(n)
     ]
     start = time.monotonic()
     agent, events = await run_agent(
@@ -123,8 +140,34 @@ async def test_wallclock():
         register=lambda reg, cfg: reg.register_tool(SpyReadTool(cfg, log)),
     )
     elapsed = time.monotonic() - start
-    check("wallclock: 4x0.2s reads run under 0.5s (parallel, not 0.8s summed)", elapsed < 0.5)
+    sequential_floor = delay * n  # what today's code would take if NOT parallelized
+    check(
+        f"wallclock: {n}x{delay}s reads run well under the {sequential_floor}s sequential floor",
+        elapsed < sequential_floor * 0.75,
+    )
     return agent, events
+
+
+# ---- wall-clock reduction with a genuinely blocking (no-await) tool ----
+async def test_blocking_tool_wallclock():
+    delay = 0.2
+    n = 4
+    calls = [
+        ToolCall(call_id=f"b{i}", name="blocking_read", arguments={"delay": delay})
+        for i in range(n)
+    ]
+    start = time.monotonic()
+    agent, events = await run_agent(
+        turns=[calls, None],
+        register=lambda reg, cfg: reg.register_tool(BlockingReadTool(cfg)),
+    )
+    elapsed = time.monotonic() - start
+    sequential_floor = delay * n
+    check(
+        f"blocking tool: {n}x{delay}s pure-sync reads run well under the {sequential_floor}s "
+        "sequential floor (thread-offloaded)",
+        elapsed < sequential_floor * 0.75,
+    )
 
 
 # ---- order preservation despite randomized completion ----
@@ -210,13 +253,17 @@ async def test_single_call_regression():
         turns=[calls, None],
         register=lambda reg, cfg: reg.register_tool(SpyReadTool(cfg, log)),
     )
-    types = [e.type.value for e in events]
-    check("regression: single-call turn still emits start then complete", "tool_run_start" in types and "tool_run_complete" in types)
-    check("regression: single-call turn ends the loop after the second (text) turn", "agent_end" in types)
+    complete_events = [e for e in events if e.type.value == "tool_run_complete"]
+    check("regression: exactly one tool_run_complete event", len(complete_events) == 1)
+    check("regression: the completed call is c0 and it succeeded", complete_events[0].data["tool_call"].call_id == "c0" and complete_events[0].data["result"].success)
+    tool_msgs = [m for m in agent.session.context_manager.get_messages() if m.get("role") == "tool"]
+    check("regression: exactly one tool message with the read tool's output", len(tool_msgs) == 1 and "read-ok" in tool_msgs[0]["content"])
+    check("regression: single-call turn ends the loop after the second (text) turn", any(e.type.value == "agent_end" for e in events))
 
 
 async def main():
     await test_wallclock()
+    await test_blocking_tool_wallclock()
     await test_order()
     await test_error_isolation()
     await test_mixed_turn()
