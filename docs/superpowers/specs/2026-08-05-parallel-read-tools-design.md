@@ -40,11 +40,21 @@ Partition a turn's `tool_calls` list into maximal contiguous runs sharing the sa
 ```python
 def _is_read_kind(tc: ToolCall, registry: ToolRegistry) -> bool:
     tool = registry.get(tc.name)
-    return tool is not None and tool.kind == ToolKind.READ
+    return (
+        tool is not None
+        and tool.kind == ToolKind.READ
+        and not tool.is_mutating(tc.arguments or {})
+    )
 ```
 
+The `is_mutating` check excludes tools that merely default to `ToolKind.READ` but are
+actually write-capable — `SubAgent` is the concrete case: it inherits the `READ` default
+but `is_mutating()` always returns `True` (a subagent can have `write_file`/`edit`/`shell`
+access), so two subagent calls in a row must never be batched.
+
 - A run where the predicate is `True` (length ≥ 1) executes as a batch via
-  `asyncio.gather`, bounded by a module-level `asyncio.Semaphore(4)`.
+  `asyncio.gather`, bounded by an instance-scoped `asyncio.Semaphore(4)` (per-`Agent`, set
+  in `__init__` — avoids any cross-instance/cross-event-loop sharing hazard).
 - Any other call — write/shell/network/memory/mcp, or an unknown tool name (predicate
   `False`) — executes exactly as today: one at a time, via the existing per-call code path,
   unchanged.
