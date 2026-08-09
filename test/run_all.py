@@ -18,6 +18,7 @@ TESTS = [
     "test_config.py",
     "test_context.py",
     "test_registry.py",
+    "test_parallel_reads.py",
     "test_tools.py",
     "test_subagents.py",
     "test_discovery.py",

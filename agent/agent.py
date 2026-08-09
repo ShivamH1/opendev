@@ -1,15 +1,18 @@
 from __future__ import annotations
 from agent.session import Session
 from client.response import ToolCall, StreamEventType
-from tools.base import ToolResult
+from tools.base import ToolResult, ToolKind
 from agent.events import AgentEvent, AgentEventType
 from config.config import Config
 from prompts.system import create_loop_breaker_prompt
 from safety.approval import ConfirmationCallback
 from typing import AsyncGenerator, Any
+import asyncio
 
 
 class Agent:
+    _READ_BATCH_CONCURRENCY = 4
+
     def __init__(
         self,
         config: Config,
@@ -19,6 +22,7 @@ class Agent:
         self.session: Session | None = Session(config)
         self.session.approval_manager.confirmation_callback = confirmation_callback
         self._pending_tool_calls: list[ToolCall] = []
+        self._read_batch_semaphore = asyncio.Semaphore(self._READ_BATCH_CONCURRENCY)
 
     async def run(self, message: str):
         await self.session.hook_system.trigger_before_agent(message)
@@ -41,6 +45,71 @@ class Agent:
 
         await self.session.hook_system.trigger_after_agent(message, final_response)
         yield AgentEvent.agent_end(final_response, usage=self.session._total_usage)
+
+    def _group_tool_calls(self, tool_calls: list[ToolCall]) -> list[list[ToolCall]]:
+        """Partition a turn's calls into groups: a maximal contiguous run of
+        ToolKind.READ calls becomes one group; every other call (or an unknown
+        tool name) is always its own single-call group."""
+        groups: list[list[ToolCall]] = []
+        read_run: list[ToolCall] = []
+        for tc in tool_calls:
+            tool = self.session.tool_registry.get(tc.name)
+            is_read = (
+                tool is not None
+                and tool.kind == ToolKind.READ
+                and not tool.is_mutating(tc.arguments or {})
+            )
+            if is_read:
+                read_run.append(tc)
+                continue
+            if read_run:
+                groups.append(read_run)
+                read_run = []
+            groups.append([tc])
+        if read_run:
+            groups.append(read_run)
+        return groups
+
+    async def _invoke_tool_call(self, tc: ToolCall, cwd) -> ToolResult:
+        try:
+            return await self.session.tool_registry.invoke(
+                tc.name,
+                tc.arguments or {},
+                cwd=cwd,
+                approval_manager=self.session.approval_manager,
+                hook_system=self.session.hook_system,
+            )
+        except Exception as e:
+            error_msg = f"Tool execution failed: {str(e)}"
+            return ToolResult.error_result(error=error_msg, output=error_msg)
+
+    def _invoke_tool_call_in_thread(self, tc: ToolCall, cwd) -> ToolResult:
+        """Runs the full invoke chain (hooks + tool.execute) on a fresh,
+        thread-local event loop, so a blocking READ tool's file I/O doesn't
+        stall the main loop. Safe because HookSystem holds no shared asyncio
+        primitives and the batch semaphore is acquired/released on the main
+        loop, never inside this thread."""
+        return asyncio.run(self._invoke_tool_call(tc, cwd))
+
+    async def _invoke_read_bounded(self, tc: ToolCall, cwd) -> ToolResult:
+        async with self._read_batch_semaphore:
+            return await asyncio.to_thread(self._invoke_tool_call_in_thread, tc, cwd)
+
+    def _finalize_tool_result(self, tc: ToolCall, result: ToolResult) -> AgentEvent:
+        content = (
+            result.output
+            if result.success
+            else (result.error or "Unknown tool error")
+        )
+        self.session.context_manager.add_tool_message(
+            tool_call_id=tc.call_id,
+            name=tc.name,
+            content=content,
+        )
+        self._pending_tool_calls = [
+            t for t in self._pending_tool_calls if t.call_id != tc.call_id
+        ]
+        return AgentEvent.tool_run_complete(tc, result)
 
     async def _agentic_loop(self) -> AsyncGenerator[AgentEvent, None]:
         cwd = self.config.cwd
@@ -132,40 +201,22 @@ class Agent:
                 self.session.context_manager.prune_tool_outputs()
                 break
 
-            for tc in tool_calls:
-                yield AgentEvent.tool_run_start(tc)
-
-                self.session.loop_detector.record_action(
-                    "tool_call", tool_name=tc.name, args=tc.arguments or {}
-                )
-
-                try:
-                    result = await self.session.tool_registry.invoke(
-                        tc.name,
-                        tc.arguments or {},
-                        cwd=cwd,
-                        approval_manager=self.session.approval_manager,
-                        hook_system=self.session.hook_system,
+            for group in self._group_tool_calls(tool_calls):
+                for tc in group:
+                    yield AgentEvent.tool_run_start(tc)
+                    self.session.loop_detector.record_action(
+                        "tool_call", tool_name=tc.name, args=tc.arguments or {}
                     )
-                    content = (
-                        result.output
-                        if result.success
-                        else (result.error or "Unknown tool error")
-                    )
-                except Exception as e:
-                    error_msg = f"Tool execution failed: {str(e)}"
-                    result = ToolResult.error_result(error=error_msg, output=error_msg)
-                    content = error_msg
 
-                self.session.context_manager.add_tool_message(
-                    tool_call_id=tc.call_id,
-                    name=tc.name,
-                    content=content,
-                )
-                self._pending_tool_calls = [
-                    t for t in self._pending_tool_calls if t.call_id != tc.call_id
-                ]
-                yield AgentEvent.tool_run_complete(tc, result)
+                if len(group) > 1:
+                    group_results = await asyncio.gather(
+                        *(self._invoke_read_bounded(tc, cwd) for tc in group)
+                    )
+                else:
+                    group_results = [await self._invoke_tool_call(group[0], cwd)]
+
+                for tc, result in zip(group, group_results):
+                    yield self._finalize_tool_result(tc, result)
 
             # If the model is stuck repeating actions, nudge it to change course.
             loop_reason = self.session.loop_detector.check_for_loop()
